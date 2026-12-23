@@ -432,13 +432,18 @@ struct CloneScratch {
 int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth) {
   struct stat st;
   if (lstat(src, &st) != 0) return d::err(errno);
+  const char* src_file = src;
+  if (S_ISLNK(st.st_mode) && path::hardlink_alias(src, scratch.target)) {
+    if (lstat(scratch.target, &st) != 0) return d::err(errno);
+    src_file = scratch.target;
+  }
   // A copy of a file of the sealed System volume keeps the times the source reports.
-  d::sealed_volume_times(src, st);
+  d::sealed_volume_times(src_file, st);
   struct stat guest = st;
-  d::apply_guest_mode(guest, src, -1, false);
+  d::apply_guest_mode(guest, src_file, -1, false);
   if (S_ISLNK(st.st_mode)) {
     auto& target = scratch.target;
-    ssize_t n = readlink(src, target, sizeof target - 1);
+    ssize_t n = readlink(src_file, target, sizeof target - 1);
     if (n < 0) return d::err(errno);
     target[n] = 0;
     if (symlink(target, dst) != 0) return d::err(errno);
@@ -447,10 +452,12 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     if (mkdir(dst, (st.st_mode & 07777) | 0700) != 0) return d::err(errno);
     DIR* dir = opendir(src);
     if (!dir) return d::err(errno);
+    const bool hide_links = path::is_container_root(src);
     const size_t slen = strlen(src), dlen = strlen(dst);
     int e = 0;
     while (dirent* de = readdir(dir)) {
       if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (hide_links && !strcmp(de->d_name, ".idroid-links")) continue;
       const size_t n = strlen(de->d_name) + 1;
       if (slen + 1 + n > path::kMax || dlen + 1 + n > path::kMax) { e = d::ENAMETOOLONG_; break; }
       src[slen] = dst[dlen] = '/';
@@ -474,9 +481,9 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
       if (errno != EPERM) return d::err(errno);
     }
   } else if (S_ISREG(st.st_mode)) {
-    int in = open(src, O_RDONLY | O_CLOEXEC);
+    int in = open(src_file, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
-    if (!depth && download::importing(g_exe_path, src)) {
+    if (!depth && download::importing(g_exe_path, src_file)) {
       if (int error = download::snapshot(in, st)) {
         close(in);
         return d::err(error);
@@ -545,10 +552,10 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     // The firmware's own attributes (not the ones the mode and owner are kept in).
     auto& names = scratch.names;
     auto& value = scratch.value;
-    ssize_t n = llistxattr(src, names, sizeof names);
+    ssize_t n = llistxattr(src_file, names, sizeof names);
     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
       if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
-      ssize_t v = lgetxattr(src, names + i, value, sizeof value);
+      ssize_t v = lgetxattr(src_file, names + i, value, sizeof value);
       if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
     }
     // The creation time, which XNU's clone keeps (copyfile's COPYFILE_ALL does not;
@@ -556,13 +563,13 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     // as its creation time.
     if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
       int64_t sec = st.st_ctim.tv_sec, nsec = st.st_ctim.tv_nsec;
-      d::get_guest_crtime(src, -1, false, &sec, &nsec);  // leaves them where none is recorded
+      d::get_guest_crtime(src_file, -1, false, &sec, &nsec);  // leaves them where none is recorded
       d::set_guest_crtime(dst, -1, sec, nsec, false);
     }
     // The copy was made through the host, under the caller's umask; a clone keeps the
     // source's mode whatever the umask, so it is set, not compared with what was asked for.
     d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
-    uint32_t fl = d::get_guest_flags(src, -1, false);
+    uint32_t fl = d::get_guest_flags(src_file, -1, false);
     if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
     if (fl) d::set_guest_flags(dst, -1, fl, false);
   }
@@ -755,6 +762,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
+  char alias_buf[path::kMax];
+  if (fd < 0 && nofollow && path::hardlink_alias(host_path, alias_buf)) {
+    host_path = alias_buf;
+  }
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
   struct Pin {
@@ -1236,7 +1247,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   if (holds_fold_mount(from) || holds_fold_mount(to)) return Sys::fail(d::EBUSY_);
   if (crosses_fold_mount(from, to)) return Sys::fail(d::EXDEV_);
   auto perform = [&] {
-    return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
+    return host(path::rename_file(from, to, flags));
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
   if (!d::g_macos_ssv) return perform();
@@ -2633,6 +2644,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
+      if (!byfd && (fl & 1)) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+      }
       if ((e = at(static_cast<int64_t>(a[byfd ? 1 : 2]), a[byfd ? 2 : 3], false, hp2))) { *out = Sys::fail(e); return true; }
       if ((!byfd && sandbox::host_path_denied(hp, false)) || sandbox::host_path_denied(hp2, true)) {
         *out = Sys::fail(d::EPERM_);
@@ -2654,7 +2669,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+      if (holds_fold_mount(hp)) {
+        *out = Sys::fail(d::EBUSY_);
+      } else {
+        int r = rmdir(hp);
+        if (r != 0 && errno == ENOTEMPTY && path::is_container_root(hp)) {
+          char links_dir[path::kMax];
+          int nlen = snprintf(links_dir, sizeof links_dir, "%s/.idroid-links", hp);
+          if (nlen > 0 && static_cast<size_t>(nlen) < sizeof links_dir && rmdir(links_dir) == 0)
+            r = rmdir(hp);
+          else
+            errno = ENOTEMPTY;
+        }
+        *out = host(r);
+      }
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
@@ -2722,11 +2750,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(e);
         return true;
       }
-      // Where Android denied a hard link, link_fallback made the WebKit cache's hash and records
-      // links to one body. Such a link stands for the file the hard link would have named, so
-      // the body is linked again, whatever AT_SYMLINK_FOLLOW says.
+      // Where Android denied a hard link, link_fallback made aliases to one backing file
+      // (WebKit cache blobs or container hard links). Such a link stands for the file the
+      // hard link would have named, so the body is linked again, whatever AT_SYMLINK_FOLLOW says.
       char alias[path::kMax];
-      if (!follow && path::blob_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+      if (!follow && (path::blob_alias(hp, alias) || path::hardlink_alias(hp, alias)))
+        snprintf(hp, sizeof hp, "%s", alias);
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
         *out = Sys::fail(d::EPERM_);
         return true;
@@ -2735,9 +2764,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
       if (crosses_fold_mount(hp, hp2)) { *out = Sys::fail(d::EXDEV_); return true; }
-      if (link(hp, hp2) == 0) *out = Sys::ok();
+      if (!path::is_hardlink_backing(hp) && link(hp, hp2) == 0) *out = Sys::ok();
       else {
-        e = path::link_fallback(hp, hp2, errno);
+        e = path::link_fallback(hp, hp2, path::is_hardlink_backing(hp) ? EACCES : errno);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
       return true;
@@ -2765,6 +2794,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], follow, hp, nullptr, no_links))) {
         *out = Sys::fail(e);
         return true;
+      }
+      if (!follow) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
       }
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
@@ -2799,6 +2832,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp, nullptr, no_links)
                             : path::resolve(gstr(a[0]), follow, hp);
         if (e) { *out = Sys::fail(e); return true; }
+        if (!follow) {
+          char alias[path::kMax];
+          if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+        }
         struct stat dst;
         if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
@@ -3191,6 +3228,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
       if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, gpth, follow, hp,
                        gpath, no_links))) { *out = Sys::fail(e); return true; }
+      if (!follow) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+      }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
       *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
       return true;
@@ -3238,6 +3279,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // component: the resolver answers ELOOP for one in the middle.
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
       if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if (!follow) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+      }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
@@ -3331,6 +3376,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         cg[glen] = '/';
       }
       const size_t hbase = hlen + 1, gbase = glen + 1;
+      const bool hide_links_dir = path::is_container_root(dir_host);
       uint64_t used = 0, count = 0;
       uint8_t dbuf[4096];
       while (true) {
@@ -3342,6 +3388,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
+          if (hide_links_dir && !strcmp(de->d_name, ".idroid-links")) { pos = de->d_off; continue; }
           const size_t bytes = strlen(de->d_name) + 1;
           if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
             pos = de->d_off;  // Never use a truncated name to look up another entry.
@@ -3401,6 +3448,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if (a[5] & 1) {
+          char alias[path::kMax];
+          if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+        }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
         r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
@@ -3426,6 +3477,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if (a[5] & 1) {
+          char alias[path::kMax];
+          if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+        }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
@@ -3446,6 +3501,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
         if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
+        if (a[2] & 1) {
+          char alias[path::kMax];
+          if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+        }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
@@ -3477,6 +3536,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
            (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links)))) {
         *out = Sys::fail(e);
         return true;
+      }
+      if (n == B_listxattr && !follow) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
       }
       if (n == B_listxattr && sandbox::host_path_denied(hp, false)) {
         *out = Sys::fail(d::EPERM_);

@@ -854,6 +854,10 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  if (!follow) {
+    char alias[path::kMax];
+    if (path::hardlink_alias(host_path, alias)) snprintf(host_path, sizeof host_path, "%s", alias);
+  }
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -3229,6 +3233,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
                          : path::resolve(gstr(a[0]), false, hp))
         return Sys::fail(e);
+      if (!follow) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+      }
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
       uint64_t zero = 0;
@@ -3266,6 +3274,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
                           follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
         return Sys::fail(e);
+      if (!follow) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+      }
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
@@ -3287,10 +3299,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const char* asked = gstr(n == B_access ? a[0] : a[1]);
       if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
       const bool as_dir = path::names_directory(asked);
-      const bool link_itself = (aflags & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)) && !as_dir;
+      bool link_itself = (aflags & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)) && !as_dir;
       int e = n == B_access ? path::resolve(asked, true, hp)
                             : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp, nullptr, nullptr, no_links);
       if (e) return Sys::fail(e);
+      if (link_itself) {
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) {
+          snprintf(hp, sizeof hp, "%s", alias);
+          link_itself = false;
+        }
+      }
       struct stat lst;
       if (as_dir && stat(hp, &lst) == 0 && !S_ISDIR(lst.st_mode)) return Sys::fail(d::ENOTDIR_);
       bool raw;
@@ -3362,6 +3381,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int e = n == B_readlink ? path::resolve(gstr(a[0]), false, hp)
                               : at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
       if (e) return Sys::fail(e);
+      char alias[path::kMax];
+      if (path::hardlink_alias(hp, alias)) {
+        if (sandbox::host_path_denied(alias, false)) return Sys::fail(d::EPERM_);
+        return Sys::fail(d::EINVAL_);
+      }
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return n == B_readlink ? host(readlink(hp, gp<char>(a[1]), a[2]))
                              : host(readlink(hp, gp<char>(a[2]), a[3]));

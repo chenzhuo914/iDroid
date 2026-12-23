@@ -21,6 +21,7 @@
 #include "../../kernel/bsd_fd.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/download.h"
+#include "../../kernel/path.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -322,6 +323,87 @@ int main() {
     close(dfd);
     unlink(dp);
     rmdir(short_dir);
+  }
+
+  // Container hard-link fallback entries look like DT_REG with the backing inode,
+  // ordinary guest symlinks stay DT_LNK, and .idroid-links is hidden from the root.
+  {
+    char croot[600];
+    snprintf(croot, sizeof croot, "%s/croot", root);
+    mkdir(croot, 0755);
+    path::set_root(croot);
+    auto mk = [&](const char* rel) {
+      char d[1024];
+      snprintf(d, sizeof d, "%s%s", croot, rel);
+      mkdir(d, 0755);
+    };
+    mk("/private");
+    mk("/private/var");
+    mk("/private/var/mobile");
+    mk("/private/var/mobile/Containers");
+    mk("/private/var/mobile/Containers/Data");
+    mk("/private/var/mobile/Containers/Data/Application");
+    mk("/private/var/mobile/Containers/Data/Application/APP");
+
+    char appdir[1024], src[1200], dst[1200], gsym[1200];
+    snprintf(appdir, sizeof appdir, "%s/private/var/mobile/Containers/Data/Application/APP", croot);
+    snprintf(src, sizeof src, "%s/a.jpg", appdir);
+    snprintf(dst, sizeof dst, "%s/b.jpg", appdir);
+    snprintf(gsym, sizeof gsym, "%s/link.jpg", appdir);
+    int f = open(src, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (f >= 0) {
+      (void)write(f, "img", 3);
+      close(f);
+    }
+    struct stat orig{};
+    check(lstat(src, &orig) == 0, "container dirent test file created");
+    check(path::link_fallback(src, dst, EACCES) == 0, "container link_fallback succeeds");
+    check(symlink("a.jpg", gsym) == 0, "container guest symlink created");
+
+    int cfd = open(appdir, O_RDONLY | O_DIRECTORY);
+    check(cfd >= 0, "open container root");
+    bool saw_a = false, saw_b = false, saw_sym = false, saw_hidden = false;
+    uint64_t ino_a = 0, ino_b = 0;
+    uint8_t type_a = 0, type_b = 0, type_sym = 0;
+    while (cfd >= 0) {
+      int64_t cb = -1;
+      int ce = 0;
+      int64_t cn = getdents(cfd, buf, sizeof buf, &cb, &ce);
+      check(cn >= 0 && ce == 0, "read container dirents");
+      if (cn <= 0) break;
+      for (int64_t k = 0; k < cn;) {
+        Entry en = entry(buf + k);
+        if (!strcmp(en.name, "a.jpg")) { saw_a = true; ino_a = en.ino; type_a = en.type; }
+        else if (!strcmp(en.name, "b.jpg")) { saw_b = true; ino_b = en.ino; type_b = en.type; }
+        else if (!strcmp(en.name, "link.jpg")) { saw_sym = true; type_sym = en.type; }
+        else if (!strcmp(en.name, ".idroid-links")) { saw_hidden = true; }
+        k += en.reclen;
+      }
+    }
+    if (cfd >= 0) close(cfd);
+    check(!saw_hidden, ".idroid-links is hidden in container root getdirentries64");
+    check(saw_a && saw_b && type_a == DT_REG && type_b == DT_REG,
+          "container hard-link aliases report DT_REG");
+    check(ino_a == static_cast<uint64_t>(orig.st_ino) && ino_b == static_cast<uint64_t>(orig.st_ino),
+          "container hard-link aliases share the backing inode in getdirentries64");
+    check(saw_sym && type_sym == DT_LNK, "ordinary guest symlink stays DT_LNK");
+
+    unlink(gsym);
+    check(path::unlink_file(src) == 0 && path::unlink_file(dst) == 0, "cleanup container aliases");
+    for (const char* rel : {
+             "/private/var/mobile/Containers/Data/Application/APP",
+             "/private/var/mobile/Containers/Data/Application",
+             "/private/var/mobile/Containers/Data",
+             "/private/var/mobile/Containers",
+             "/private/var/mobile",
+             "/private/var",
+             "/private",
+             "",
+         }) {
+      char d[1024];
+      snprintf(d, sizeof d, "%s%s", croot, rel);
+      rmdir(d);
+    }
   }
 
   // Clean up.

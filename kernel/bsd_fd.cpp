@@ -7,6 +7,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -14,6 +15,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "path.h"
 
 namespace idroid::bsd_fd {
 namespace d = idroid::darwin;
@@ -48,6 +50,21 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
   }
   char buf[8192];
   size_t used = 0;
+  char dir_host[path::kMax];
+  bool have_dir = false, dir_in_container = false, dir_is_container_root = false;
+  size_t dir_len = 0;
+  auto ensure_dir = [&]() {
+    if (have_dir) return;
+    have_dir = true;
+    char proc[64];
+    path::format_proc_self_fd(proc, sizeof proc, fd);
+    ssize_t dn = readlink(proc, dir_host, sizeof dir_host - 1);
+    if (dn <= 0) return;
+    dir_host[dn] = '\0';
+    dir_len = static_cast<size_t>(dn);
+    dir_in_container = path::in_container(dir_host);
+    dir_is_container_root = path::is_container_root(dir_host);
+  };
   while (true) {
     off_t pos = lseek(fd, 0, SEEK_CUR);
     long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
@@ -74,6 +91,15 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
         *err = d::EIO_;
         return -1;
       }
+      if ((e->d_type == DT_DIR || e->d_type == DT_UNKNOWN) && namlen == 13 &&
+          memcmp(e->d_name, ".idroid-links", 13) == 0) {
+        ensure_dir();
+        if (dir_is_container_root) {
+          pos = e->d_off;
+          i += e->d_reclen;
+          continue;
+        }
+      }
       // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
       size_t rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};
       if (rec > cap - used) {
@@ -81,14 +107,29 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
         full = true;
         break;
       }
-      uint8_t* r = out + used;
       uint64_t ino = e->d_ino, seek = static_cast<uint64_t>(e->d_off);
+      uint8_t dtype = e->d_type;
+      if (dtype == DT_LNK || dtype == DT_UNKNOWN) {
+        ensure_dir();
+        if (dir_in_container && dir_len + 1 + namlen + 1 <= path::kMax) {
+          char entry[path::kMax], body[path::kMax];
+          memcpy(entry, dir_host, dir_len);
+          entry[dir_len] = '/';
+          memcpy(entry + dir_len + 1, e->d_name, namlen + 1);
+          struct stat bst;
+          if (path::hardlink_alias(entry, body) && lstat(body, &bst) == 0) {
+            ino = bst.st_ino;
+            dtype = DT_REG;
+          }
+        }
+      }
+      uint8_t* r = out + used;
       uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
       memcpy(r, &ino, 8);
       memcpy(r + 8, &seek, 8);
       memcpy(r + 16, &reclen, 2);
       memcpy(r + 18, &nl, 2);
-      r[20] = e->d_type;
+      r[20] = dtype;
       memcpy(r + 21, e->d_name, namlen + 1);
       if (rec > 21 + namlen + 1) memset(r + 21 + namlen + 1, 0, rec - (21 + namlen + 1));
       used += rec;

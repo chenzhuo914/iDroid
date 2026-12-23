@@ -701,21 +701,27 @@ namespace idroid::darwin {
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
   const bool immutable = host_path && is_immutable_system_path(host_path);
-  // WebKit counts a body once while its Blobs entry has at least one record link.
+  // WebKit counts a body once while its Blobs entry has at least one record link, and
+  // container hard-link fallbacks keep their link count on the backing file in .idroid-links.
   if (!immutable && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
     const size_t rl = path::root_len();
     const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0 &&
                        (host_path[rl] == '/' || !host_path[rl]))
                           ? host_path + rl
                           : host_path;
+    const char* attr = nullptr;
     for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
       if (b > rel && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
-        uint32_t links;
-        ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
-                            : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
-        if (n == sizeof links) st.st_nlink = links;
+        attr = kBlobLinks;
         break;
       }
+    }
+    if (!attr && strstr(rel, "/.idroid-links/") != nullptr) attr = kHardLinks;
+    if (attr) {
+      uint32_t links;
+      ssize_t n = fd >= 0 ? fgetxattr(fd, attr, &links, sizeof links)
+                          : lgetxattr(host_path, attr, &links, sizeof links);
+      if (n == sizeof links) st.st_nlink = links;
     }
   }
   if (!need_owner && !need_mode) return;

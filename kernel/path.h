@@ -157,12 +157,21 @@ int resolve_stat(const char* guest, bool follow_last, char* host_out, struct sta
                  bool* have_st, const char* base_guest = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
-// a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).
-// unlink_file follows unlink(2)'s return convention.
+// a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS) or an
+// emulated single-inode hard link inside an app or AppGroup container.
+// unlink_file and rename_file follow unlink(2) / rename(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
+int rename_file(const char* from, const char* to, unsigned flags = 0);
 // Whether the host path name is one of the links link_fallback made for a WebKit cache body
 // (the hash in Blobs, a record) where a hard link was denied: body gets the file it stands for.
 bool blob_alias(const char* name, char* body);
+// Whether the host path name is an emulated hard link in an app or AppGroup container
+// (made by link_fallback when Android denies link(2)): body gets the backing regular file.
+bool hardlink_alias(const char* name, char* body);
+// Container path helpers for hiding and cleaning up the internal .idroid-links directory.
+bool in_container(const char* host_path);
+bool is_container_root(const char* host_path);
+bool is_hardlink_backing(const char* host_path);
 
 }  // namespace idroid::path
