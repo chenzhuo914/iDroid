@@ -330,6 +330,8 @@ static void check_guest_copy() {
 
 static void test_hw_optional_features() {
   using namespace idroid::trap;
+  const uint64_t old_hi = idroid::vm::g_guest_hi;
+  idroid::vm::g_guest_hi = UINT64_MAX;
   struct Case {
     const char* name;
     int32_t expected;
@@ -366,6 +368,7 @@ static void test_hw_optional_features() {
               !r2.err && len32 == 4 && v32 == tc.expected,
           what);
   }
+  idroid::vm::g_guest_hi = old_hi;
 }
 
 int main() {
