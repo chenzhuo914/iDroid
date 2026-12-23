@@ -117,6 +117,7 @@ void rusage_from_linux(const struct ::rusage& in, void* out);
 inline constexpr char kModeAttr[] = "user.idroid.mode";
 inline constexpr char kBlobLinks[] = "user.idroid.bloblinks";
 inline constexpr char kHardLinks[] = "user.idroid.hardlinks";
+inline constexpr uint32_t kHardLinksMagic = 0x4b4c4449u;  // 'IDLK'
 // Darwin's dev_t from Linux's: the major in the top 8 bits, the minor in the low 24.
 int32_t dev_from_linux(uint64_t dev);
 

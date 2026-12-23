@@ -173,5 +173,9 @@ bool hardlink_alias(const char* name, char* body);
 bool in_container(const char* host_path);
 bool is_container_root(const char* host_path);
 bool is_hardlink_backing(const char* host_path);
+// Resolves an open backing-file descriptor back to a live guest-visible alias path
+// (or the last recorded alias path if unlinked while open) so F_GETPATH / fgetattrlist
+// never expose .idroid-links/<inode>.
+bool hardlink_fd_guest_path(int fd, const char* host_path, char* guest_out, size_t cap);
 
 }  // namespace idroid::path

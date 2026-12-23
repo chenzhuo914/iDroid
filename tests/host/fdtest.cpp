@@ -345,11 +345,12 @@ int main() {
     mk("/private/var/mobile/Containers/Data/Application");
     mk("/private/var/mobile/Containers/Data/Application/APP");
 
-    char appdir[1024], src[1200], dst[1200], gsym[1200];
+    char appdir[1024], src[1200], dst[1200], gsym[1200], forged[1200];
     snprintf(appdir, sizeof appdir, "%s/private/var/mobile/Containers/Data/Application/APP", croot);
     snprintf(src, sizeof src, "%s/a.jpg", appdir);
     snprintf(dst, sizeof dst, "%s/b.jpg", appdir);
     snprintf(gsym, sizeof gsym, "%s/link.jpg", appdir);
+    snprintf(forged, sizeof forged, "%s/forged.jpg", appdir);
     int f = open(src, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (f >= 0) {
       (void)write(f, "img", 3);
@@ -359,12 +360,15 @@ int main() {
     check(lstat(src, &orig) == 0, "container dirent test file created");
     check(path::link_fallback(src, dst, EACCES) == 0, "container link_fallback succeeds");
     check(symlink("a.jpg", gsym) == 0, "container guest symlink created");
+    char body[path::kMax] = {};
+    check(path::hardlink_alias(src, body) && symlink(body + path::root_len(), forged) == 0,
+          "container forged symlink created");
 
     int cfd = open(appdir, O_RDONLY | O_DIRECTORY);
     check(cfd >= 0, "open container root");
-    bool saw_a = false, saw_b = false, saw_sym = false, saw_hidden = false;
+    bool saw_a = false, saw_b = false, saw_sym = false, saw_forged = false, saw_hidden = false;
     uint64_t ino_a = 0, ino_b = 0;
-    uint8_t type_a = 0, type_b = 0, type_sym = 0;
+    uint8_t type_a = 0, type_b = 0, type_sym = 0, type_forged = 0;
     while (cfd >= 0) {
       int64_t cb = -1;
       int ce = 0;
@@ -376,6 +380,7 @@ int main() {
         if (!strcmp(en.name, "a.jpg")) { saw_a = true; ino_a = en.ino; type_a = en.type; }
         else if (!strcmp(en.name, "b.jpg")) { saw_b = true; ino_b = en.ino; type_b = en.type; }
         else if (!strcmp(en.name, "link.jpg")) { saw_sym = true; type_sym = en.type; }
+        else if (!strcmp(en.name, "forged.jpg")) { saw_forged = true; type_forged = en.type; }
         else if (!strcmp(en.name, ".idroid-links")) { saw_hidden = true; }
         k += en.reclen;
       }
@@ -387,9 +392,15 @@ int main() {
     check(ino_a == static_cast<uint64_t>(orig.st_ino) && ino_b == static_cast<uint64_t>(orig.st_ino),
           "container hard-link aliases share the backing inode in getdirentries64");
     check(saw_sym && type_sym == DT_LNK, "ordinary guest symlink stays DT_LNK");
+    check(saw_forged && type_forged == DT_LNK, "forged guest symlink to .idroid-links stays DT_LNK");
 
+    unlink(forged);
     unlink(gsym);
     check(path::unlink_file(src) == 0 && path::unlink_file(dst) == 0, "cleanup container aliases");
+    char lockf[1024];
+    snprintf(lockf, sizeof lockf, "%s/hardlinks.lock", path::shm_dir());
+    unlink(lockf);
+    rmdir(path::shm_dir());
     for (const char* rel : {
              "/private/var/mobile/Containers/Data/Application/APP",
              "/private/var/mobile/Containers/Data/Application",
@@ -414,7 +425,7 @@ int main() {
     unlink(p);
   }
   download_snapshot(root);
-  rmdir(root);
+  check(rmdir(root) == 0, "cleanup fdtest root");
 
   if (failures) {
     fprintf(stderr, "fdtest: %d failed\n", failures);

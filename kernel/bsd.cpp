@@ -128,6 +128,7 @@ bool fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
+  if (path::hardlink_fd_guest_path(fd, host, out, path::kMax)) return true;
   if (path::strip_root(host, out)) return true;
   // A host device the guest opened through /dev (ptmx, a PTY slave, tty,
   // null, ...): its guest name is the same, except a slave is ttysNNN.
@@ -4386,8 +4387,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       auto matches_live = [&](const char* candidate) {
         char hp[path::kMax];
         struct stat st;
-        return path::resolve(candidate, false, hp) == 0 && lstat(hp, &st) == 0 &&
-               identity_matches(dev, hp) && static_cast<uint64_t>(st.st_ino) == a[3];
+        if (path::resolve(candidate, false, hp) != 0) return false;
+        char alias[path::kMax];
+        if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
+        return lstat(hp, &st) == 0 && identity_matches(dev, hp) &&
+               static_cast<uint64_t>(st.st_ino) == a[3];
       };
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.

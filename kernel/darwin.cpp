@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
+#include <vector>
 
 #include "path.h"
 
@@ -717,7 +718,30 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       }
     }
     if (!attr && strstr(rel, "/.idroid-links/") != nullptr) attr = kHardLinks;
-    if (attr) {
+    if (attr == kHardLinks) {
+      auto read_hardlink_count = [&](const uint8_t* data, ssize_t n) {
+        if (n < 12) return;
+        uint32_t magic = 0, links = 0;
+        memcpy(&magic, data, 4);
+        memcpy(&links, data + 4, 4);
+        if (magic == kHardLinksMagic) st.st_nlink = links;
+      };
+      uint8_t buf[4096];
+      ssize_t n = fd >= 0 ? fgetxattr(fd, attr, buf, sizeof buf)
+                          : lgetxattr(host_path, attr, buf, sizeof buf);
+      if (n >= 12) {
+        read_hardlink_count(buf, n);
+      } else if (n < 0 && errno == ERANGE) {
+        ssize_t need = fd >= 0 ? fgetxattr(fd, attr, nullptr, 0)
+                               : lgetxattr(host_path, attr, nullptr, 0);
+        if (need >= 12 && need <= 65536) {
+          std::vector<uint8_t> big(static_cast<size_t>(need));
+          ssize_t got = fd >= 0 ? fgetxattr(fd, attr, big.data(), big.size())
+                                : lgetxattr(host_path, attr, big.data(), big.size());
+          if (got >= 12) read_hardlink_count(big.data(), got);
+        }
+      }
+    } else if (attr) {
       uint32_t links;
       ssize_t n = fd >= 0 ? fgetxattr(fd, attr, &links, sizeof links)
                           : lgetxattr(host_path, attr, &links, sizeof links);

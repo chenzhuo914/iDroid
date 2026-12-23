@@ -2194,24 +2194,36 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
     if (glen) memcpy(g, guest_dir, glen);
     g[glen] = '/';
     const size_t gbase = glen + 1;
+    const bool hide_links_dir = path::is_container_root(host_dir);
+    const bool dir_in_container = path::in_container(host_dir);
     while (dirent* de = readdir(d)) {
       // The budget is what the walk may look at, and a folder is looked into for each of its
       // entries: taken once per folder it was counting folders, and a wide one went past it.
       if (--*budget <= 0) break;
       if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (hide_links_dir && !strcmp(de->d_name, ".idroid-links")) continue;
       // readdir already supplied the id of this non-directory. Still lstat
-      // every candidate, unknown type and directory before using its path.
-      if (de->d_ino && de->d_ino != ino && de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
+      // every candidate, unknown type, directory, and container symlink (which may be a
+      // hard-link alias whose backing inode matches `ino`) before using its path.
+      if (de->d_ino && de->d_ino != ino && de->d_type != DT_DIR && de->d_type != DT_UNKNOWN &&
+          !(dir_in_container && de->d_type == DT_LNK))
+        continue;
       const size_t nlen = strlen(de->d_name);
       if (hbase + nlen >= sizeof h || gbase + nlen >= sizeof g) continue;
       memcpy(h + hbase, de->d_name, nlen + 1);
       memcpy(g + gbase, de->d_name, nlen + 1);
       struct stat st;
       if (lstat(h, &st) != 0) continue;
-      if (static_cast<uint64_t>(st.st_ino) == ino && identity_matches(fsid, h)) {
+      const char* check_host = h;
+      char alias_body[path::kMax];
+      if (dir_in_container && S_ISLNK(st.st_mode) && path::hardlink_alias(h, alias_body)) {
+        if (lstat(alias_body, &st) != 0) continue;
+        check_host = alias_body;
+      }
+      if (static_cast<uint64_t>(st.st_ino) == ino && identity_matches(fsid, check_host)) {
         // A single miss can visit thousands of entries and evict cached paths,
         // including the rest of a bookmark's path. Keep only the hit.
-        record_inode_path(volume_dev(h), st.st_ino, g);  // under the device it reports
+        record_inode_path(volume_dev(check_host), st.st_ino, g);  // under the device it reports
         const size_t out_len = gbase + nlen;
         if (out_len > 0 && out_len < cap) {
           memcpy(out, g, out_len + 1);
