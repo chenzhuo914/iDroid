@@ -177,6 +177,10 @@ bool is_hardlink_backing(const char* host_path);
 // (or the last recorded alias path if unlinked while open) so F_GETPATH / fgetattrlist
 // never expose .idroid-links/<inode>.
 bool hardlink_fd_guest_path(int fd, const char* host_path, char* guest_out, size_t cap);
+// Visits each live guest-visible alias path recorded for an emulated hard-link backing
+// file (or alias) at host_path until visitor returns true.
+bool find_hardlink_alias_guest(const char* host_path,
+                               bool (*visitor)(const char* guest_path, void* ctx), void* ctx);
 // Reconciles and reclaims any pending-final-unlink or orphaned backing files under
 // <container_root_host>/.idroid-links and removes the directory when empty.
 void reconcile_container_hardlinks(const char* container_root_host);

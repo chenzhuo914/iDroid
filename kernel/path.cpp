@@ -1256,7 +1256,6 @@ int promote_backing_to_group(const char* old_body, const ContainerRoot& old_cb,
     // Keep old_body forwarding symlink and trans journal intact on write failure.
     return werr;
   }
-  cleanup_staging_symlinks_for(new_body.c_str(), new_body_guest);
   (void)unlink(old_body);
   cleanup_empty_hardlink_dir(old_body);
   *meta = std::move(committed);
@@ -1537,33 +1536,64 @@ int publish_blob(int fd, const char* src, const char* dst) {
 }
 
 // Checks whether a symlink inside .idroid-links/ is still referenced as kHlPendingPromote
-// by its target backing file (reconciling the target first). Unlinks stale forwarding or
-// staging symlinks and returns false when none remains live. Must be called under HardlinkLock.
-bool check_or_reclaim_links_symlink(const char* entry) {
+// by its target backing file (reconciling the target first). Only unlinks the entry when
+// it is positively confirmed stale (self-pointing interrupted setup, target ENOENT, or
+// decoded target metadata with no matching kHlPendingPromote). Preserves the entry and
+// returns a non-zero errno on any inspection, I/O, or metadata error. Must be called
+// under HardlinkLock.
+int check_or_reclaim_links_symlink(const char* entry, bool* keep_out) {
+  *keep_out = true;
   char target[kMax];
   const ssize_t n = readlink(entry, target, sizeof target - 1);
-  bool keep = false;
-  if (n > 0 && target[0] == '/') {
-    target[n] = '\0';
-    char fwd_host[kMax];
-    if (to_host(target, fwd_host) && strcmp(fwd_host, entry) != 0) {
-      HardlinkMeta meta;
-      if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
-        if (meta.has_pending()) (void)reconcile_meta(fwd_host, &meta);
-        if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
-          const char* entry_guest = host_to_guest_rel(entry);
-          for (const auto& e : meta.entries) {
-            if (e.state == kHlPendingPromote && entry_guest && e.guest_path == entry_guest) {
-              keep = true;
-              break;
-            }
-          }
-        }
+  if (n < 0) {
+    if (errno == ENOENT) {
+      *keep_out = false;
+      return 0;
+    }
+    return errno ? errno : EIO;
+  }
+  if (static_cast<size_t>(n) >= sizeof target - 1) return ENAMETOOLONG;
+  if (n == 0 || target[0] != '/') return EIO;
+  target[n] = '\0';
+  char fwd_host[kMax];
+  if (!to_host(target, fwd_host)) return ENAMETOOLONG;
+  if (strcmp(fwd_host, entry) == 0) {
+    // Self-pointing symlink left only if initial materialization crashed before RENAME_EXCHANGE.
+    (void)unlink(entry);
+    *keep_out = false;
+    return 0;
+  }
+  HardlinkMeta meta;
+  if (int rerr = read_hardlink_meta_path(fwd_host, &meta)) {
+    if (rerr == ENOENT) {
+      (void)unlink(entry);
+      *keep_out = false;
+      return 0;
+    }
+    return rerr;
+  }
+  if (meta.has_pending()) {
+    if (int rerr = reconcile_meta(fwd_host, &meta)) return rerr;
+    if (int rerr = read_hardlink_meta_path(fwd_host, &meta)) {
+      if (rerr == ENOENT) {
+        (void)unlink(entry);
+        *keep_out = false;
+        return 0;
       }
+      return rerr;
     }
   }
-  if (!keep) (void)unlink(entry);
-  return keep;
+  const char* entry_guest = host_to_guest_rel(entry);
+  if (!entry_guest) return EIO;
+  for (const auto& e : meta.entries) {
+    if (e.state == kHlPendingPromote && e.guest_path == entry_guest) {
+      *keep_out = true;
+      return 0;
+    }
+  }
+  (void)unlink(entry);
+  *keep_out = false;
+  return 0;
 }
 
 struct MovedAlias {
@@ -1650,7 +1680,12 @@ int collect_aliases_under(const std::string& dir_host, const std::string& old_ro
               break;
             }
           } else if (S_ISLNK(bst.st_mode)) {
-            if (check_or_reclaim_links_symlink(bp.c_str())) {
+            bool keep = false;
+            if (int rerr = check_or_reclaim_links_symlink(bp.c_str(), &keep)) {
+              err = rerr;
+              break;
+            }
+            if (keep) {
               err = EXDEV;
               break;
             }
@@ -2037,6 +2072,82 @@ bool hardlink_fd_guest_path(int fd, const char* host_path, char* guest_out, size
   return true;
 }
 
+bool find_hardlink_alias_guest(const char* host_path,
+                               bool (*visitor)(const char* guest_path, void* ctx), void* ctx) {
+  if (!host_path || !visitor) return false;
+  char body_buf[kMax];
+  const char* body = nullptr;
+  HardlinkMeta meta;
+  const ContainerRoot cr = parse_container(host_path);
+  ino_t want_ino = 0;
+  const bool is_backing_path =
+      cr.kind != ContainerKind::kNone && parse_backing_ino(host_path, cr, &want_ino);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    body = nullptr;
+    if (is_backing_path) {
+      struct stat bst{};
+      if (lstat(host_path, &bst) != 0) return false;
+      if (S_ISREG(bst.st_mode) && bst.st_ino == want_ino) {
+        body = host_path;
+      } else if (S_ISLNK(bst.st_mode)) {
+        char fwd_target[kMax];
+        const ssize_t fn = readlink(host_path, fwd_target, sizeof fwd_target - 1);
+        if (fn <= 0 || fwd_target[0] != '/') return false;
+        fwd_target[fn] = '\0';
+        if (!to_host(fwd_target, body_buf)) return false;
+        const ContainerRoot cfwd = parse_container(body_buf);
+        ino_t fwd_ino = 0;
+        if (cfwd.kind != ContainerKind::kAppGroup || !parse_backing_ino(body_buf, cfwd, &fwd_ino) ||
+            fwd_ino != want_ino || lstat(body_buf, &bst) != 0 || !S_ISREG(bst.st_mode) ||
+            bst.st_ino != want_ino)
+          return false;
+        body = body_buf;
+      } else {
+        return false;
+      }
+    } else if (hardlink_alias_raw(host_path, body_buf, nullptr)) {
+      body = body_buf;
+    } else {
+      return false;
+    }
+    if (read_hardlink_meta_path(body, &meta) == 0) break;
+    if (attempt == 0 && is_backing_path && body == host_path) continue;
+    return false;
+  }
+  if (!body || meta.entries.empty()) return false;
+  const char* body_guest = host_to_guest_rel(body);
+  if (!body_guest) return false;
+  std::string promote_old_guest;
+  for (const auto& e : meta.entries) {
+    if (e.state == kHlPendingPromote) {
+      promote_old_guest = e.guest_path;
+      break;
+    }
+  }
+  std::vector<std::string> seen;
+  for (const auto& e : meta.entries) {
+    if (e.state != kHlCommitted && e.state != kHlPendingAdd && e.state != kHlPendingRemove)
+      continue;
+    bool dup = false;
+    for (const auto& s : seen) {
+      if (s == e.guest_path) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) continue;
+    char alias_host[kMax];
+    if (!to_host(e.guest_path.c_str(), alias_host)) continue;
+    if (alias_link_live_at(alias_host, e.alias_ino, body_guest) ||
+        (!promote_old_guest.empty() && e.state == kHlPendingRemove &&
+         alias_link_live_at(alias_host, e.alias_ino, promote_old_guest.c_str()))) {
+      seen.push_back(e.guest_path);
+      if (visitor(e.guest_path.c_str(), ctx)) return true;
+    }
+  }
+  return false;
+}
+
 bool blob_alias(const char* name, char* body) {
   if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' || !webkit_cache_dir(name + g_root_len))
     return false;
@@ -2396,7 +2507,8 @@ void reconcile_container_hardlinks(const char* container_root_host) {
         (void)unlink(entry.c_str());
       }
     } else if (S_ISLNK(st.st_mode)) {
-      (void)check_or_reclaim_links_symlink(entry.c_str());
+      bool keep = false;
+      (void)check_or_reclaim_links_symlink(entry.c_str(), &keep);
     }
   }
   (void)rmdir(dir.c_str());

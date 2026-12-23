@@ -439,7 +439,7 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
     }
   } pinned;
   const char* src_file = src;
-  if (S_ISLNK(st.st_mode) && path::hardlink_alias(src, scratch.target)) {
+  auto pin_alias = [&](int* err_out) -> bool {
     // Pin the regular backing inode via O_NOFOLLOW before copying, retrying if a
     // concurrent AppGroup promotion swaps old_body for a forwarding symlink. Never route
     // an internal hard-link alias through the guest-symlink cloning branch.
@@ -453,12 +453,14 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
       if (fd < 0) {
         err = errno;
         if (err == ENOENT || err == ELOOP) continue;
-        return d::err(err);
+        *err_out = err;
+        return false;
       }
       if (fstat(fd, &st) != 0) {
         err = errno;
         close(fd);
-        return d::err(err);
+        *err_out = err;
+        return false;
       }
       if (!S_ISREG(st.st_mode)) {
         close(fd);
@@ -467,10 +469,39 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
       }
       pinned.fd = fd;
       src_file = scratch.target;
-      err = 0;
-      break;
+      *err_out = 0;
+      return true;
     }
-    if (pinned.fd < 0) return d::err(err);
+    *err_out = err;
+    return false;
+  };
+  if (S_ISLNK(st.st_mode) && path::hardlink_alias(src, scratch.target)) {
+    int err = 0;
+    if (!pin_alias(&err)) return d::err(err);
+  } else if (S_ISREG(st.st_mode)) {
+    // Pin regular files up front via O_NOFOLLOW so a concurrent first-link conversion
+    // (RENAME_EXCHANGE to an internal absolute guest symlink) retries against the backing
+    // inode instead of failing with ENOENT or reading metadata from the alias symlink.
+    int fd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+      if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return d::err(err);
+      }
+      if (S_ISREG(st.st_mode)) {
+        pinned.fd = fd;
+      } else {
+        close(fd);
+      }
+    } else {
+      int err = errno;
+      if ((err == ENOENT || err == ELOOP) && path::hardlink_alias(src, scratch.target)) {
+        if (!pin_alias(&err)) return d::err(err);
+      } else {
+        return d::err(err);
+      }
+    }
   }
   // A copy of a file of the sealed System volume keeps the times the source reports.
   d::sealed_volume_times(src_file, st);

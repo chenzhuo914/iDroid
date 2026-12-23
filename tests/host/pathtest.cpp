@@ -1838,6 +1838,206 @@ int main() {
         }
       }
 
+      // (p) Shared inode cache holding a denied private app alias does not block an authorized
+      // peer: find_hardlink_alias_guest discovers an authorized AppGroup or granted sibling
+      // alias, while still finding none when no alias is permitted.
+      {
+        std::string g_priv = app1 + "/Documents/byid_priv.bin";
+        std::string g_grp = grp1 + "/Media/byid_grp.bin";
+        std::string h_priv = host_of(g_priv), h_grp = host_of(g_grp);
+        int fd = open(h_priv.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { (void)write(fd, "byid", 4); close(fd); }
+        char backing[path::kMax] = {};
+        ok_f = ok_f && path::link_fallback(h_priv.c_str(), h_grp.c_str(), EACCES) == 0 &&
+               path::resolve(g_priv.c_str(), true, backing) == 0 &&
+               path::is_hardlink_backing(backing);
+
+        idroid::sandbox::ExtensionTable empty_exts;
+        idroid::sandbox::PolicyContext app2_ctx{};
+        app2_ctx.euid = 501;
+        app2_ctx.self_container = app2.c_str();
+        app2_ctx.extensions = &empty_exts;
+        struct SearchCtx {
+          const idroid::sandbox::PolicyContext* ctx;
+          std::string found;
+        };
+        auto finder = [](const char* cand, void* v) -> bool {
+          auto* c = static_cast<SearchCtx*>(v);
+          if (!idroid::sandbox::should_deny_path(*c->ctx, cand, false)) {
+            c->found = cand;
+            return true;
+          }
+          return false;
+        };
+        // Private alias is denied to app2; find_hardlink_alias_guest locates the AppGroup alias.
+        SearchCtx grp_ctx{&app2_ctx, {}};
+        ok_f = ok_f && idroid::sandbox::should_deny_path(app2_ctx, g_priv.c_str(), false) &&
+               path::find_hardlink_alias_guest(backing, finder, &grp_ctx) &&
+               grp_ctx.found == g_grp &&
+               path::unlink_file(h_priv.c_str()) == 0 && path::unlink_file(h_grp.c_str()) == 0;
+
+        // Private-only hard link (two aliases in APP1): app2 with no extension finds none;
+        // app2 with a file-specific extension on the second alias discovers that alias.
+        std::string g_p1 = app1 + "/Documents/byid_p1.bin";
+        std::string g_p2 = app1 + "/tmp/byid_p2.bin";
+        std::string h_p1 = host_of(g_p1), h_p2 = host_of(g_p2);
+        fd = open(h_p1.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { (void)write(fd, "priv", 4); close(fd); }
+        char pbacking[path::kMax] = {};
+        ok_f = ok_f && path::link_fallback(h_p1.c_str(), h_p2.c_str(), EACCES) == 0 &&
+               path::resolve(g_p1.c_str(), true, pbacking) == 0 &&
+               path::is_hardlink_backing(pbacking);
+        SearchCtx deny_ctx{&app2_ctx, {}};
+        ok_f = ok_f && !path::find_hardlink_alias_guest(pbacking, finder, &deny_ctx) &&
+               deny_ctx.found.empty();
+        idroid::sandbox::ExtensionTable p2_exts;
+        p2_exts.add(idroid::sandbox::Access::kReadOnly, g_p2.c_str());
+        app2_ctx.extensions = &p2_exts;
+        SearchCtx p2_ctx{&app2_ctx, {}};
+        ok_f = ok_f && idroid::sandbox::should_deny_path(app2_ctx, g_p1.c_str(), false) &&
+               path::find_hardlink_alias_guest(pbacking, finder, &p2_ctx) &&
+               p2_ctx.found == g_p2 &&
+               path::unlink_file(h_p1.c_str()) == 0 && path::unlink_file(h_p2.c_str()) == 0;
+      }
+
+      // (q) Clone-style regular-file pin retries cleanly when first hard link converts src
+      // between initial lstat and O_NOFOLLOW open.
+      {
+        for (int round = 0; round < 30 && ok_f; ++round) {
+          std::string a_h = host_of(app1 + "/Documents/clone_src_" + std::to_string(round));
+          std::string b_h = host_of(app1 + "/tmp/clone_dst_" + std::to_string(round));
+          int fd = open(a_h.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+          if (fd >= 0) { (void)write(fd, "clone", 5); close(fd); }
+          struct stat sorig{};
+          ok_f = ok_f && lstat(a_h.c_str(), &sorig) == 0;
+          std::atomic<bool> ready{false}, stop{false}, clone_err{false};
+          std::thread cloner([&]() {
+            ready.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+              struct stat st{};
+              if (lstat(a_h.c_str(), &st) != 0) {
+                clone_err.store(true, std::memory_order_relaxed);
+                break;
+              }
+              int pfd = -1;
+              char target[path::kMax] = {};
+              auto pin_backing = [&]() -> bool {
+                for (int attempt = 0; attempt < 6; ++attempt) {
+                  if (attempt > 0 && !path::hardlink_alias(a_h.c_str(), target)) return false;
+                  int tfd = open(target, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                  if (tfd < 0) {
+                    if (errno == ENOENT || errno == ELOOP) continue;
+                    return false;
+                  }
+                  if (fstat(tfd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    pfd = tfd;
+                    return true;
+                  }
+                  close(tfd);
+                }
+                return false;
+              };
+              if (S_ISLNK(st.st_mode) && path::hardlink_alias(a_h.c_str(), target)) {
+                if (!pin_backing()) clone_err.store(true, std::memory_order_relaxed);
+              } else if (S_ISREG(st.st_mode)) {
+                int tfd = open(a_h.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                if (tfd >= 0) {
+                  if (fstat(tfd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    pfd = tfd;
+                  } else {
+                    close(tfd);
+                    clone_err.store(true, std::memory_order_relaxed);
+                  }
+                } else if ((errno == ENOENT || errno == ELOOP) &&
+                           path::hardlink_alias(a_h.c_str(), target)) {
+                  if (!pin_backing()) clone_err.store(true, std::memory_order_relaxed);
+                } else {
+                  clone_err.store(true, std::memory_order_relaxed);
+                }
+              } else {
+                clone_err.store(true, std::memory_order_relaxed);
+              }
+              if (pfd >= 0) {
+                char buf[8] = {};
+                if (st.st_ino != sorig.st_ino || pread(pfd, buf, 5, 0) != 5 ||
+                    memcmp(buf, "clone", 5) != 0)
+                  clone_err.store(true, std::memory_order_relaxed);
+                close(pfd);
+              }
+              if (clone_err.load(std::memory_order_relaxed)) break;
+            }
+          });
+          while (!ready.load(std::memory_order_acquire)) {}
+          ok_f = ok_f && path::link_fallback(a_h.c_str(), b_h.c_str(), EACCES) == 0;
+          stop.store(true, std::memory_order_release);
+          cloner.join();
+          ok_f = ok_f && !clone_err.load(std::memory_order_relaxed) &&
+                 path::unlink_file(a_h.c_str()) == 0 && path::unlink_file(b_h.c_str()) == 0;
+        }
+      }
+
+      // (r) O_SYMLINK O_PATH descriptor check distinguishes converted internal hard-link
+      // aliases (must retry against backing file) from ordinary guest symlinks.
+      {
+        std::string a_h = host_of(app1 + "/Documents/osym_a.bin");
+        std::string b_h = host_of(app1 + "/tmp/osym_b.bin");
+        std::string gsym_h = host_of(app1 + "/Documents/osym_guest_link");
+        int fd = open(a_h.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { (void)write(fd, "osym", 4); close(fd); }
+        ok_f = ok_f && path::link_fallback(a_h.c_str(), b_h.c_str(), EACCES) == 0 &&
+               symlink("osym_a.bin", gsym_h.c_str()) == 0;
+        int afd = open(a_h.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int gfd = open(gsym_h.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        struct stat afst{}, gfst{};
+        char ac[path::kMax] = {};
+        ok_f = ok_f && afd >= 0 && gfd >= 0 && fstat(afd, &afst) == 0 && S_ISLNK(afst.st_mode) &&
+               path::hardlink_alias(a_h.c_str(), ac) && fstat(gfd, &gfst) == 0 &&
+               S_ISLNK(gfst.st_mode) && !path::hardlink_alias(gsym_h.c_str(), ac);
+        if (afd >= 0) close(afd);
+        if (gfd >= 0) close(gfd);
+        ok_f = ok_f && unlink(gsym_h.c_str()) == 0 && path::unlink_file(a_h.c_str()) == 0 &&
+               path::unlink_file(b_h.c_str()) == 0;
+      }
+
+      // (s) Corrupt/unreadable target backing metadata preserves forwarding symlinks in
+      // .idroid-links/ and refuses moving the old container instead of unlinking them.
+      {
+        std::string app_bad = "/private/var/mobile/Containers/Data/Application/APP_BADMETA";
+        std::string app_bad2 = "/private/var/mobile/Containers/Data/Application/APP_BADMETA2";
+        std::string hb = host_of(app_bad), hb2 = host_of(app_bad2);
+        ok_f = ok_f && mkdir(hb.c_str(), 0755) == 0;
+        std::string f1 = hb + "/f1.bin", g1 = host_of(grp1 + "/Media/badmeta_g1.bin");
+        int fd = open(f1.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { (void)write(fd, "bm", 2); close(fd); }
+        char nb[path::kMax] = {};
+        struct stat snb{};
+        ok_f = ok_f && path::link_fallback(f1.c_str(), g1.c_str(), EACCES) == 0 &&
+               path::hardlink_alias(g1.c_str(), nb) && lstat(nb, &snb) == 0 &&
+               path::unlink_file(f1.c_str()) == 0;
+        // Save valid metadata, install forwarding symlink, then corrupt backing metadata.
+        uint8_t saved_meta[4096];
+        const ssize_t saved_len = lgetxattr(nb, darwin::kHardLinks, saved_meta, sizeof saved_meta);
+        std::string old_links = hb + "/.idroid-links";
+        std::string fwd = old_links + "/" + std::to_string(snb.st_ino);
+        std::string nb_guest = grp1 + "/.idroid-links/" + std::to_string(snb.st_ino);
+        const char bad_bytes[4] = {'B', 'A', 'D', '!'};
+        struct stat fwd_st{};
+        ok_f = ok_f && saved_len > 0 && (mkdir(old_links.c_str(), 0700) == 0 || errno == EEXIST) &&
+               symlink(nb_guest.c_str(), fwd.c_str()) == 0 &&
+               lsetxattr(nb, darwin::kHardLinks, bad_bytes, sizeof bad_bytes, 0) == 0;
+        // reconcile_container_hardlinks must preserve `fwd`, and rename_file must refuse with EIO.
+        path::reconcile_container_hardlinks(hb.c_str());
+        ok_f = ok_f && lstat(fwd.c_str(), &fwd_st) == 0 && S_ISLNK(fwd_st.st_mode) &&
+               path::rename_file(hb.c_str(), hb2.c_str(), 0) == -1 && errno == EIO &&
+               lstat(fwd.c_str(), &fwd_st) == 0 && S_ISLNK(fwd_st.st_mode);
+        // Restore valid metadata so normal reclamation and cleanup proceed.
+        ok_f = ok_f &&
+               lsetxattr(nb, darwin::kHardLinks, saved_meta, static_cast<size_t>(saved_len), 0) == 0 &&
+               path::rename_file(hb.c_str(), hb2.c_str(), 0) == 0 &&
+               gone(hb2 + "/.idroid-links/" + std::to_string(snb.st_ino)) &&
+               rmdir(hb2.c_str()) == 0 && path::unlink_file(g1.c_str()) == 0 && gone(nb);
+      }
+
       if (!ok_f) {
         fprintf(stderr, "FAIL container hardlink follow-up recovery/promotion/lock checks\n");
         ok_c = false;

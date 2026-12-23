@@ -1032,6 +1032,16 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       char alias_check[path::kMax];
       if (resolved_backing || path::hardlink_alias(host_path, alias_check)) continue;
     }
+    if (fd >= 0 && (dflags & d::O_SYMLINK_) && !resolved_backing) {
+      struct stat fst{};
+      char alias_check[path::kMax];
+      if (fstat(fd, &fst) == 0 && S_ISLNK(fst.st_mode) &&
+          path::hardlink_alias(host_path, alias_check)) {
+        close(fd);
+        if (attempt < 3) continue;
+        return Sys::fail(d::ENOENT_);
+      }
+    }
     if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
       if (int error = download::lock_writer(fd, host_path)) {
         close(fd);
@@ -4373,19 +4383,61 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int fd = -1;
       int err = d::ENOENT_;
       bool stale = true;
+      local[0] = '\0';
+      auto try_hardlink_aliases = [&](const char* denied_guest) -> int {
+        char hp[path::kMax];
+        if (path::resolve(denied_guest, true, hp) != 0 || !path::is_hardlink_backing(hp)) return -1;
+        struct Ctx {
+          decltype(try_open)& open_fn;
+          const char* skip_a;
+          const char* skip_b;
+          int fd = -1;
+        } ctx{try_open, denied_guest, local[0] ? local : nullptr, -1};
+        path::find_hardlink_alias_guest(
+            hp,
+            [](const char* candidate, void* v) -> bool {
+              auto* c = static_cast<Ctx*>(v);
+              if (strcmp(candidate, c->skip_a) == 0) return false;
+              if (c->skip_b && strcmp(candidate, c->skip_b) == 0) return false;
+              int cand_err = d::ENOENT_;
+              bool cand_stale = false;
+              int cand_fd = c->open_fn(candidate, &cand_err, &cand_stale);
+              if (cand_fd >= 0) {
+                c->fd = cand_fd;
+                return true;
+              }
+              return false;
+            },
+            &ctx);
+        return ctx.fd;
+      };
       const bool cached = !root && lookup_inode_path(fsid, ino, guest, sizeof guest);
       if (root) {
         fd = try_open(root, &err, &stale);
       } else if (cached) {
+        const char* denied_guest = guest;
         fd = try_open(guest, &err, &stale);
-        if (fd < 0 && stale && lookup_local_inode_path(fsid, ino, local, sizeof local) &&
-            strcmp(local, guest) != 0) {
-          fd = try_open(local, &err, &stale);
+        if (fd < 0 && (stale || err == d::EPERM_) &&
+            lookup_local_inode_path(fsid, ino, local, sizeof local) && strcmp(local, guest) != 0) {
+          int local_err = d::ENOENT_;
+          bool local_stale = true;
+          fd = try_open(local, &local_err, &local_stale);
+          if (fd < 0 && stale) {
+            err = local_err;
+            stale = local_stale;
+            if (!local_stale && local_err == d::EPERM_) denied_guest = local;
+          }
+        }
+        if (fd < 0 && !stale && err == d::EPERM_) {
+          fd = try_hardlink_aliases(denied_guest);
         }
       }
       if (!root && fd < 0 && stale) {
         if (find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr)) {
           fd = try_open(guest, &err, &stale);
+          if (fd < 0 && !stale && err == d::EPERM_) {
+            fd = try_hardlink_aliases(guest);
+          }
         } else {
           ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
           err = d::ENOENT_;
@@ -4406,24 +4458,42 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
       const int32_t dev = static_cast<int32_t>(fsid[0]);
-      auto matches_live = [&](const char* candidate) {
-        char hp[path::kMax];
+      auto matches_live = [&](const char* candidate, char* host_out, char* canon_out) {
+        char hp[path::kMax], cg[path::kMax];
         struct stat st;
-        if (path::resolve(candidate, false, hp) != 0) return false;
+        if (path::resolve(candidate, false, hp, cg) != 0) return false;
         char alias[path::kMax];
         if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
-        return lstat(hp, &st) == 0 && identity_matches(dev, hp) &&
-               static_cast<uint64_t>(st.st_ino) == a[3];
+        if (lstat(hp, &st) != 0 || !identity_matches(dev, hp) ||
+            static_cast<uint64_t>(st.st_ino) != a[3])
+          return false;
+        if (host_out) snprintf(host_out, path::kMax, "%s", hp);
+        if (canon_out) snprintf(canon_out, path::kMax, "%s", cg);
+        return true;
       };
-      char cached[path::kMax], local[path::kMax];
+      char cached[path::kMax], local[path::kMax], denied_host[path::kMax] = {},
+                                                  alias_guest[path::kMax] = {};
+      bool saw_denied = false;
       // APFS object 2 names the mount itself. Don't walk its contents.
       const char* known = a[3] == 2 ? mount_point(dev) : loader::known_path(fsid[0], a[3]);
       if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
-        if (matches_live(cached)) {
-          known = cached;
-        } else if (lookup_local_inode_path(dev, a[3], local, sizeof local) &&
-                   strcmp(local, cached) != 0 && matches_live(local)) {
-          known = local;
+        char hp[path::kMax], cg[path::kMax];
+        if (matches_live(cached, hp, cg)) {
+          if (!sandbox::guest_path_denied(cg, false)) {
+            known = cached;
+          } else {
+            saw_denied = true;
+            snprintf(denied_host, sizeof denied_host, "%s", hp);
+          }
+        }
+        if (!known && lookup_local_inode_path(dev, a[3], local, sizeof local) &&
+            strcmp(local, cached) != 0 && matches_live(local, hp, cg)) {
+          if (!sandbox::guest_path_denied(cg, false)) {
+            known = local;
+          } else {
+            saw_denied = true;
+            if (!denied_host[0]) snprintf(denied_host, sizeof denied_host, "%s", hp);
+          }
         }
       }
       // A file the cache has not seen: the volume's own tree is walked for the inode, once,
@@ -4431,10 +4501,40 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Foundation asks for a path by inode before replacing a file in place, and the answer
       // decides whether the replacement happens at all.
       char walked[path::kMax];
-      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
-        known = walked;
+      if (!known && !saw_denied &&
+          find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
+        char hp[path::kMax], cg[path::kMax];
+        if (!sandbox::guest_path_denied(walked, false)) {
+          known = walked;
+        } else {
+          saw_denied = true;
+          if (matches_live(walked, hp, cg)) snprintf(denied_host, sizeof denied_host, "%s", hp);
+        }
+      }
+      if (!known && saw_denied && denied_host[0] && path::is_hardlink_backing(denied_host)) {
+        struct AliasCtx {
+          decltype(matches_live)& live_fn;
+          char* out;
+          size_t cap;
+        } actx{matches_live, alias_guest, sizeof alias_guest};
+        if (path::find_hardlink_alias_guest(
+                denied_host,
+                [](const char* candidate, void* v) -> bool {
+                  auto* c = static_cast<AliasCtx*>(v);
+                  char cg[path::kMax];
+                  if (!c->live_fn(candidate, nullptr, cg)) return false;
+                  if (sandbox::guest_path_denied(cg, false)) return false;
+                  const size_t n = strlen(candidate) + 1;
+                  if (n > c->cap) return false;
+                  memcpy(c->out, candidate, n);
+                  return true;
+                },
+                &actx)) {
+          known = alias_guest;
+        }
       }
       if (!known) {
+        if (saw_denied) return Sys::fail(d::EPERM_);
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
       }
