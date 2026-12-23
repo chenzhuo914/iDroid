@@ -19,10 +19,11 @@ import (
 //
 // quarantineZeroedContainerDBs (`fwprep job`, before every boot) checks only
 // MobileContainerManager's database directories and moves strictly zero-filled,
-// non-empty SQLite files (along with any sibling -wal/-shm/-journal sidecars) aside
-// as .corrupt (or .corrupt.2, ...) so containermanagerd can initialize a fresh
-// database on boot. Valid databases, 0-byte files, symlinks, and non-zero damaged
-// files are left untouched.
+// non-empty SQLite files (along with any non-recoverable -wal/-shm/-journal sidecars)
+// aside as .corrupt (or .corrupt.2, ...) so containermanagerd can initialize a fresh
+// database on boot. Valid databases, 0-byte files, symlinks, non-zero damaged files,
+// and any database accompanied by a non-zero -wal or -journal (which may hold
+// recoverable committed SQLite transactions) are left untouched.
 var containerManagerDBDirs = []string{
 	"private/var/mobile/Library/MobileContainerManager",
 	"private/var/containers/Library/MobileContainerManager",
@@ -31,6 +32,7 @@ var containerManagerDBDirs = []string{
 }
 
 var sqliteSidecarSuffixes = []string{"-wal", "-shm", "-journal"}
+var sqliteRecoverySidecars = []string{"-wal", "-journal"}
 
 func isSQLiteDBName(name string) bool {
 	return strings.HasSuffix(name, ".sqlite3") ||
@@ -38,28 +40,33 @@ func isSQLiteDBName(name string) bool {
 		strings.HasSuffix(name, ".db")
 }
 
-func isZeroFilledRegularFile(path string) (bool, error) {
+// inspectRegularFile checks a path without following symlinks. It reports whether the
+// file is a regular file, its byte count, and whether every byte read was zero.
+func inspectRegularFile(path string) (regular bool, size int64, zeroOnly bool, err error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return false, 0, true, nil
 		}
-		return false, err
+		return false, 0, false, err
 	}
-	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return false, nil
+	if !info.Mode().IsRegular() {
+		return false, 0, false, nil
+	}
+	if info.Size() == 0 {
+		return true, 0, true, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return false, err
+		return false, 0, false, err
 	}
 	defer f.Close()
 	finfo, err := f.Stat()
 	if err != nil {
-		return false, err
+		return false, 0, false, err
 	}
 	if !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
-		return false, nil
+		return false, 0, false, nil
 	}
 	buf := make([]byte, 32*1024)
 	var total int64
@@ -68,16 +75,55 @@ func isZeroFilledRegularFile(path string) (bool, error) {
 		if n > 0 {
 			total += int64(n)
 			if !allZero(buf[:n]) {
-				return false, nil
+				return true, total, false, nil
 			}
 		}
 		if errors.Is(rerr, io.EOF) {
-			return total > 0, nil
+			return true, total, true, nil
 		}
 		if rerr != nil {
-			return false, rerr
+			return false, 0, false, rerr
 		}
 	}
+}
+
+func isZeroFilledRegularFile(path string) (bool, error) {
+	regular, size, zeroOnly, err := inspectRegularFile(path)
+	if err != nil {
+		return false, err
+	}
+	return regular && size > 0 && zeroOnly, nil
+}
+
+// hasRecoverableTransactionSidecar reports whether a database has a -wal or -journal
+// file that could allow SQLite to recover committed pages (e.g. a valid WAL holding
+// page 1 after an interrupted checkpoint, or a hot rollback journal). Any existing
+// non-zero or non-regular -wal/-journal fails closed and preserves the database.
+func hasRecoverableTransactionSidecar(dbPath string) (bool, error) {
+	for _, s := range sqliteRecoverySidecars {
+		sidecar := dbPath + s
+		info, err := os.Lstat(sidecar)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return true, err
+		}
+		if !info.Mode().IsRegular() {
+			return true, nil
+		}
+		if info.Size() == 0 {
+			continue
+		}
+		regular, _, zeroOnly, err := inspectRegularFile(sidecar)
+		if err != nil {
+			return true, err
+		}
+		if !regular || !zeroOnly {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func pickCorruptSuffix(paths []string) (string, error) {
@@ -107,6 +153,10 @@ func quarantineZeroedContainerDB(root, relDir, name string) error {
 	if err != nil || !zeroed {
 		return err
 	}
+	recoverable, err := hasRecoverableTransactionSidecar(path)
+	if err != nil || recoverable {
+		return err
+	}
 	targets := []string{path}
 	for _, s := range sqliteSidecarSuffixes {
 		sidecar := path + s
@@ -125,18 +175,34 @@ func quarantineZeroedContainerDB(root, relDir, name string) error {
 	if err != nil {
 		return err
 	}
+
+	// Move sidecars BEFORE committing the main-file rename. If fwprep is interrupted
+	// between renames, the zero-filled main file stays at its live path so the next
+	// boot retries and completes the quarantine without stranding live sidecars.
+	movedSidecars := make([]string, 0, len(targets)-1)
+	rollback := func() {
+		for i := len(movedSidecars) - 1; i >= 0; i-- {
+			s := movedSidecars[i]
+			_ = os.Rename(s+suffix, s)
+		}
+	}
+	for _, sidecar := range targets[1:] {
+		if err := os.Rename(sidecar, sidecar+suffix); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			rollback()
+			return err
+		}
+		movedSidecars = append(movedSidecars, sidecar)
+	}
 	if err := os.Rename(path, path+suffix); err != nil {
+		rollback()
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "fwprep: %s was zero-filled; kept as %s\n",
 		relDir+"/"+name, name+suffix)
-	var failed []error
-	for _, sidecar := range targets[1:] {
-		if err := os.Rename(sidecar, sidecar+suffix); err != nil && !os.IsNotExist(err) {
-			failed = append(failed, err)
-		}
-	}
-	return errors.Join(failed...)
+	return nil
 }
 
 // realDirWithin checks that relDir exists under root without crossing any symlink.
