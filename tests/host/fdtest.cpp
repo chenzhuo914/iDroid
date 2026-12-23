@@ -398,9 +398,8 @@ int main() {
     unlink(gsym);
     check(path::unlink_file(src) == 0 && path::unlink_file(dst) == 0, "cleanup container aliases");
     char lockf[1024];
-    snprintf(lockf, sizeof lockf, "%s/hardlinks.lock", path::shm_dir());
+    snprintf(lockf, sizeof lockf, "%s.idroid-hardlinks.lock", croot);
     unlink(lockf);
-    rmdir(path::shm_dir());
     for (const char* rel : {
              "/private/var/mobile/Containers/Data/Application/APP",
              "/private/var/mobile/Containers/Data/Application",

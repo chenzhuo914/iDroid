@@ -566,14 +566,19 @@ int resolve_stat(const char* guest, bool follow_last, char* host_out, struct sta
 namespace {
 
 // Serializes all container hard-link mutations across threads and processes using a
-// dedicated host-only lock file outside the guest rootfs. Never opens, closes, or
+// dedicated host-only lock file tied to the shared firmware root (outside the guest
+// rootfs and independent of per-boot --scratch directories). Never opens, closes, or
 // flocks guest inodes, so guest flock(2)/O_EXLOCK cannot deadlock and POSIX F_SETLK
 // record locks are never dropped by a temporary close().
 class HardlinkLock {
  public:
   HardlinkLock() : open_guard_(trap::g_open_lock) {
     char lock_path[kMax + 64];
-    if (g_shm[0]) {
+    if (g_root_len > 1) {
+      snprintf(lock_path, sizeof lock_path, "%s.idroid-hardlinks.lock", g_root);
+      fd_ = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    }
+    if (fd_ < 0 && g_shm[0]) {
       (void)mkdir(g_shm, 0777);
       snprintf(lock_path, sizeof lock_path, "%s/hardlinks.lock", g_shm);
       fd_ = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -612,6 +617,7 @@ enum HardlinkState : uint8_t {
   kHlPendingAdd = 1,
   kHlPendingRemove = 2,
   kHlUnlinkedHint = 3,
+  kHlPendingPromote = 4,  // alias_ino == 0, guest_path == old_body_guest
 };
 
 struct HardlinkEntry {
@@ -633,7 +639,9 @@ struct HardlinkMeta {
 
   bool has_pending() const {
     for (const auto& e : entries) {
-      if (e.state == kHlPendingAdd || e.state == kHlPendingRemove) return true;
+      if (e.state == kHlPendingAdd || e.state == kHlPendingRemove ||
+          e.state == kHlPendingPromote)
+        return true;
     }
     return false;
   }
@@ -698,7 +706,7 @@ bool decode_hardlink_meta(const uint8_t* data, size_t n, HardlinkMeta* out) {
     const uint8_t state = data[off + 8];
     memcpy(&plen, data + off + 10, 2);
     off += kHardlinkEntryHeaderBytes;
-    if (state > kHlUnlinkedHint || plen == 0 || plen >= kMax || off + plen > n) return false;
+    if (state > kHlPendingPromote || plen == 0 || plen >= kMax || off + plen > n) return false;
     HardlinkEntry e;
     e.alias_ino = ino;
     e.state = state;
@@ -766,81 +774,6 @@ bool alias_link_live_at(const char* alias_host, uint64_t want_alias_ino,
   return strcmp(target, want_body_guest) == 0;
 }
 
-// Reconciles any crash-interrupted kHlPendingAdd / kHlPendingRemove entries against
-// the live directory entries on disk. Must be called under HardlinkLock.
-int reconcile_meta(const char* body, HardlinkMeta* meta) {
-  if (!meta->has_pending()) return 0;
-  const char* body_guest = host_to_guest_rel(body);
-  if (!body_guest) return EIO;
-  std::vector<HardlinkEntry> kept;
-  kept.reserve(meta->entries.size());
-  std::string last_hint;
-  for (auto& e : meta->entries) {
-    if (e.state == kHlCommitted) {
-      kept.push_back(std::move(e));
-      continue;
-    }
-    if (e.state == kHlUnlinkedHint) {
-      if (last_hint.empty()) last_hint = e.guest_path;
-      continue;
-    }
-    char alias_host[kMax];
-    if (to_host(e.guest_path.c_str(), alias_host) &&
-        alias_link_live_at(alias_host, e.alias_ino, body_guest)) {
-      e.state = kHlCommitted;
-      kept.push_back(std::move(e));
-    } else if (last_hint.empty()) {
-      last_hint = e.guest_path;
-    }
-  }
-  meta->entries = std::move(kept);
-  if (meta->live_count() == 0) {
-    HardlinkMeta unlinked;
-    if (!last_hint.empty()) {
-      unlinked.entries.push_back({0, kHlUnlinkedHint, std::move(last_hint)});
-    }
-    (void)write_hardlink_meta(body, unlinked);
-    (void)unlink(body);
-    cleanup_empty_hardlink_dir(body);
-    meta->entries.clear();
-    return 0;
-  }
-  return write_hardlink_meta(body, *meta);
-}
-
-bool hardlink_alias_raw(const char* name, char* body, ino_t* alias_ino_out) {
-  const ContainerRoot cn = parse_container(name);
-  if (cn.kind == ContainerKind::kNone || is_in_hardlink_dir(name, cn)) return false;
-  struct stat lst{};
-  if (lstat(name, &lst) != 0 || !S_ISLNK(lst.st_mode)) return false;
-  char target[kMax];
-  const ssize_t n = readlink(name, target, sizeof target - 1);
-  if (n <= 0 || target[0] != '/') return false;
-  target[n] = '\0';
-  const bool root_slash = g_root_len == 1 && g_root[0] == '/';
-  const int len = root_slash ? snprintf(body, kMax, "%s", target)
-                             : snprintf(body, kMax, "%s%s", g_root, target);
-  if (len < 0 || static_cast<size_t>(len) >= kMax) return false;
-  const ContainerRoot cb = parse_container(body);
-  ino_t want_ino = 0;
-  if (cb.kind == ContainerKind::kNone || !parse_backing_ino(body, cb, &want_ino) ||
-      !alias_matches_backing_container(name, cn, body, cb))
-    return false;
-  struct stat bst{};
-  if (lstat(body, &bst) != 0 || !S_ISREG(bst.st_mode) || bst.st_ino != want_ino) return false;
-  HardlinkMeta meta;
-  if (read_hardlink_meta_path(body, &meta) != 0) return false;
-  const uint64_t lino = static_cast<uint64_t>(lst.st_ino);
-  for (const auto& e : meta.entries) {
-    if (e.alias_ino == lino &&
-        (e.state == kHlCommitted || e.state == kHlPendingAdd || e.state == kHlPendingRemove)) {
-      if (alias_ino_out) *alias_ino_out = lst.st_ino;
-      return true;
-    }
-  }
-  return false;
-}
-
 bool make_temp_sibling_symlink(const char* target_guest, const char* dst_host,
                                std::string* tmp_out, ino_t* ino_out, int* err_out) {
   static std::atomic<uint64_t> seq{0};
@@ -874,8 +807,187 @@ bool make_temp_sibling_symlink(const char* target_guest, const char* dst_host,
   return false;
 }
 
+// Reconciles any crash-interrupted kHlPendingAdd / kHlPendingRemove / kHlPendingPromote
+// entries against the live directory entries on disk. Must be called under HardlinkLock.
+int reconcile_meta(const char* body, HardlinkMeta* meta) {
+  if (!meta->has_pending()) return 0;
+  const char* body_guest = host_to_guest_rel(body);
+  if (!body_guest) return EIO;
+  std::string promote_old_guest;
+  for (const auto& e : meta->entries) {
+    if (e.state == kHlPendingPromote) {
+      promote_old_guest = e.guest_path;
+      break;
+    }
+  }
+  const bool promoted_moved =
+      !promote_old_guest.empty() && promote_old_guest != body_guest;
+  std::vector<HardlinkEntry> kept;
+  kept.reserve(meta->entries.size());
+  auto already_kept = [&](uint64_t ino) {
+    for (const auto& k : kept) {
+      if (k.alias_ino == ino) return true;
+    }
+    return false;
+  };
+  std::string last_hint;
+  int retarget_err = 0;
+  for (auto& e : meta->entries) {
+    if (e.state == kHlPendingPromote) continue;
+    if (e.state == kHlUnlinkedHint) {
+      if (last_hint.empty()) last_hint = e.guest_path;
+      continue;
+    }
+    if (e.state == kHlCommitted) {
+      if (!already_kept(e.alias_ino)) kept.push_back(std::move(e));
+      continue;
+    }
+    char alias_host[kMax];
+    if (!to_host(e.guest_path.c_str(), alias_host)) {
+      if (last_hint.empty()) last_hint = e.guest_path;
+      continue;
+    }
+    if (alias_link_live_at(alias_host, e.alias_ino, body_guest)) {
+      if (!already_kept(e.alias_ino)) {
+        e.state = kHlCommitted;
+        kept.push_back(std::move(e));
+      }
+      continue;
+    }
+    if (promoted_moved && e.state == kHlPendingRemove &&
+        alias_link_live_at(alias_host, e.alias_ino, promote_old_guest.c_str())) {
+      // Interrupted promotion: finish retargeting this surviving alias to body_guest.
+      std::string tmp;
+      ino_t new_ino = 0;
+      int terr = 0;
+      if (!make_temp_sibling_symlink(body_guest, alias_host, &tmp, &new_ino, &terr)) {
+        retarget_err = terr;
+        kept.push_back(std::move(e));
+        continue;
+      }
+      if (rename(tmp.c_str(), alias_host) != 0) {
+        retarget_err = errno;
+        unlink(tmp.c_str());
+        kept.push_back(std::move(e));
+        continue;
+      }
+      if (!already_kept(static_cast<uint64_t>(new_ino))) {
+        kept.push_back({static_cast<uint64_t>(new_ino), kHlCommitted, std::move(e.guest_path)});
+      }
+      continue;
+    }
+    if (last_hint.empty()) last_hint = e.guest_path;
+  }
+  if (retarget_err != 0) {
+    kept.push_back({0, kHlPendingPromote, promote_old_guest});
+    meta->entries = std::move(kept);
+    (void)write_hardlink_meta(body, *meta);
+    return retarget_err;
+  }
+  meta->entries = std::move(kept);
+  if (meta->live_count() == 0) {
+    HardlinkMeta unlinked;
+    if (!last_hint.empty()) {
+      unlinked.entries.push_back({0, kHlUnlinkedHint, std::move(last_hint)});
+    }
+    (void)write_hardlink_meta(body, unlinked);
+    (void)unlink(body);
+    cleanup_empty_hardlink_dir(body);
+    if (promoted_moved) {
+      char old_host[kMax];
+      struct stat ost{};
+      if (to_host(promote_old_guest.c_str(), old_host) && lstat(old_host, &ost) == 0 &&
+          S_ISLNK(ost.st_mode)) {
+        (void)unlink(old_host);
+        cleanup_empty_hardlink_dir(old_host);
+      }
+    }
+    meta->entries.clear();
+    return 0;
+  }
+  int werr = write_hardlink_meta(body, *meta);
+  if (werr != 0) return werr;
+  if (promoted_moved) {
+    char old_host[kMax];
+    struct stat ost{};
+    if (to_host(promote_old_guest.c_str(), old_host) && lstat(old_host, &ost) == 0 &&
+        S_ISLNK(ost.st_mode)) {
+      (void)unlink(old_host);
+      cleanup_empty_hardlink_dir(old_host);
+    }
+  }
+  return 0;
+}
+
+bool hardlink_alias_raw(const char* name, char* body, ino_t* alias_ino_out) {
+  const ContainerRoot cn = parse_container(name);
+  if (cn.kind == ContainerKind::kNone || is_in_hardlink_dir(name, cn)) return false;
+  struct stat lst{};
+  if (lstat(name, &lst) != 0 || !S_ISLNK(lst.st_mode)) return false;
+  char target[kMax];
+  const ssize_t n = readlink(name, target, sizeof target - 1);
+  if (n <= 0 || target[0] != '/') return false;
+  target[n] = '\0';
+  const bool root_slash = g_root_len == 1 && g_root[0] == '/';
+  const int len = root_slash ? snprintf(body, kMax, "%s", target)
+                             : snprintf(body, kMax, "%s%s", g_root, target);
+  if (len < 0 || static_cast<size_t>(len) >= kMax) return false;
+  ContainerRoot cb = parse_container(body);
+  ino_t want_ino = 0;
+  if (cb.kind == ContainerKind::kNone || !parse_backing_ino(body, cb, &want_ino) ||
+      !alias_matches_backing_container(name, cn, body, cb))
+    return false;
+  struct stat bst{};
+  if (lstat(body, &bst) != 0) return false;
+  bool via_forward = false;
+  if (S_ISLNK(bst.st_mode)) {
+    // Follow a single forwarding hop left at old_body during an in-flight/interrupted
+    // AppGroup promotion, verified against kHlPendingPromote on the target backing file.
+    char fwd_target[kMax];
+    const ssize_t fn = readlink(body, fwd_target, sizeof fwd_target - 1);
+    if (fn <= 0 || fwd_target[0] != '/') return false;
+    fwd_target[fn] = '\0';
+    char fwd_body[kMax];
+    const int flen = root_slash ? snprintf(fwd_body, sizeof fwd_body, "%s", fwd_target)
+                                : snprintf(fwd_body, sizeof fwd_body, "%s%s", g_root, fwd_target);
+    if (flen < 0 || static_cast<size_t>(flen) >= sizeof fwd_body) return false;
+    const ContainerRoot cfwd = parse_container(fwd_body);
+    ino_t fwd_ino = 0;
+    if (cfwd.kind != ContainerKind::kAppGroup || !parse_backing_ino(fwd_body, cfwd, &fwd_ino) ||
+        fwd_ino != want_ino || !alias_matches_backing_container(name, cn, fwd_body, cfwd))
+      return false;
+    if (lstat(fwd_body, &bst) != 0 || !S_ISREG(bst.st_mode) || bst.st_ino != want_ino) return false;
+    memcpy(body, fwd_body, static_cast<size_t>(flen) + 1);
+    via_forward = true;
+  } else if (!S_ISREG(bst.st_mode) || bst.st_ino != want_ino) {
+    return false;
+  }
+  HardlinkMeta meta;
+  if (read_hardlink_meta_path(body, &meta) != 0) return false;
+  if (via_forward) {
+    bool matches_promote = false;
+    for (const auto& e : meta.entries) {
+      if (e.state == kHlPendingPromote && e.guest_path == target) {
+        matches_promote = true;
+        break;
+      }
+    }
+    if (!matches_promote) return false;
+  }
+  const uint64_t lino = static_cast<uint64_t>(lst.st_ino);
+  for (const auto& e : meta.entries) {
+    if (e.alias_ino == lino &&
+        (e.state == kHlCommitted || e.state == kHlPendingAdd || e.state == kHlPendingRemove)) {
+      if (alias_ino_out) *alias_ino_out = lst.st_ino;
+      return true;
+    }
+  }
+  return false;
+}
+
 // Moves an app-local backing file into a Shared/AppGroup container's .idroid-links
-// directory without changing its inode, and atomically retargets every live alias.
+// directory without changing its inode, keeping old_body as a live forwarding symlink
+// via RENAME_EXCHANGE until every alias is retargeted and metadata is committed.
 // Must be called under HardlinkLock.
 int promote_backing_to_group(const char* old_body, const ContainerRoot& old_cb,
                              const char* group_host_prefix, size_t group_root_len,
@@ -912,8 +1024,13 @@ int promote_backing_to_group(const char* old_body, const ContainerRoot& old_cb,
   for (const auto& e : meta->entries) {
     if (e.state != kHlCommitted) continue;
     char alias_host[kMax];
-    if (!to_host(e.guest_path.c_str(), alias_host)) continue;
-    if (!alias_link_live_at(alias_host, e.alias_ino, old_body_guest)) continue;
+    if (!to_host(e.guest_path.c_str(), alias_host) ||
+        !alias_link_live_at(alias_host, e.alias_ino, old_body_guest)) {
+      // Never move the backing inode if any committed alias cannot be accounted for.
+      for (const auto& prev : plan) unlink(prev.tmp_host.c_str());
+      cleanup_empty_hardlink_dir(new_body.c_str());
+      return EIO;
+    }
     Retarget r;
     r.alias_host = alias_host;
     r.alias_guest = e.guest_path;
@@ -931,40 +1048,88 @@ int promote_backing_to_group(const char* old_body, const ContainerRoot& old_cb,
     return ENOENT;
   }
 
-  if (syscall(SYS_renameat2, AT_FDCWD, old_body, AT_FDCWD, new_body.c_str(),
-              1u /*RENAME_NOREPLACE*/) != 0) {
+  // Persist the recoverable promotion journal on old_body BEFORE moving it.
+  HardlinkMeta orig_meta = *meta;
+  HardlinkMeta trans;
+  trans.entries.reserve(plan.size() * 2 + 1);
+  trans.entries.push_back({0, kHlPendingPromote, old_body_guest});
+  for (const auto& r : plan) {
+    trans.entries.push_back({r.old_ino, kHlPendingRemove, r.alias_guest});
+    trans.entries.push_back({static_cast<uint64_t>(r.new_ino), kHlPendingAdd, r.alias_guest});
+  }
+  if (int werr = write_hardlink_meta(old_body, trans)) {
+    for (const auto& r : plan) unlink(r.tmp_host.c_str());
+    cleanup_empty_hardlink_dir(new_body.c_str());
+    return werr;
+  }
+
+  // Place a forwarding symlink at new_body so RENAME_EXCHANGE leaves old_body pointing to
+  // new_body_guest while new_body receives the backing inode with zero missing-file window.
+  struct stat existing_new{};
+  if (lstat(new_body.c_str(), &existing_new) == 0) {
+    if (!S_ISLNK(existing_new.st_mode) || unlink(new_body.c_str()) != 0) {
+      (void)write_hardlink_meta(old_body, orig_meta);
+      for (const auto& r : plan) unlink(r.tmp_host.c_str());
+      return EIO;
+    }
+  }
+  if (symlink(new_body_guest, new_body.c_str()) != 0) {
     int err = errno;
+    (void)write_hardlink_meta(old_body, orig_meta);
+    for (const auto& r : plan) unlink(r.tmp_host.c_str());
+    cleanup_empty_hardlink_dir(new_body.c_str());
+    return err;
+  }
+  if (syscall(SYS_renameat2, AT_FDCWD, old_body, AT_FDCWD, new_body.c_str(),
+              2 /*RENAME_EXCHANGE*/) != 0) {
+    int err = errno;
+    unlink(new_body.c_str());
+    (void)write_hardlink_meta(old_body, orig_meta);
     for (const auto& r : plan) unlink(r.tmp_host.c_str());
     cleanup_empty_hardlink_dir(new_body.c_str());
     return err;
   }
 
-  // Record both old (pending-remove) and new (pending-add) alias inodes on new_body before
-  // swapping each symlink so hardlink_alias and reconcile_meta handle interruption safely.
-  HardlinkMeta trans;
-  trans.entries.reserve(plan.size() * 2);
-  for (const auto& r : plan) {
-    trans.entries.push_back({r.old_ino, kHlPendingRemove, r.alias_guest});
-    trans.entries.push_back({static_cast<uint64_t>(r.new_ino), kHlPendingAdd, r.alias_guest});
-  }
-  (void)write_hardlink_meta(new_body.c_str(), trans);
-
   HardlinkMeta committed;
   committed.entries.reserve(plan.size());
+  int first_err = 0;
   for (const auto& r : plan) {
     if (rename(r.tmp_host.c_str(), r.alias_host.c_str()) == 0) {
       committed.entries.push_back({static_cast<uint64_t>(r.new_ino), kHlCommitted, r.alias_guest});
     } else {
+      if (!first_err) first_err = errno;
       unlink(r.tmp_host.c_str());
-      committed.entries.push_back({r.old_ino, kHlCommitted, r.alias_guest});
+      committed.entries.push_back({r.old_ino, kHlPendingRemove, r.alias_guest});
     }
   }
-  int werr = write_hardlink_meta(new_body.c_str(), committed);
+  if (first_err != 0) {
+    // Keep the forwarding symlink at old_body and kHlPendingPromote so remaining old aliases
+    // stay resolvable and reconcile_meta can finish retargeting later.
+    committed.entries.push_back({0, kHlPendingPromote, old_body_guest});
+    (void)write_hardlink_meta(new_body.c_str(), committed);
+    return first_err;
+  }
+  if (int werr = write_hardlink_meta(new_body.c_str(), committed)) {
+    // Keep old_body forwarding symlink and trans journal intact on write failure.
+    return werr;
+  }
+  (void)unlink(old_body);
   cleanup_empty_hardlink_dir(old_body);
-  if (werr != 0) return werr;
   *meta = std::move(committed);
   *new_body_out = std::move(new_body);
   return 0;
+}
+
+bool container_pair_allowed(const char* src, const ContainerRoot& cs,
+                            const char* dst, const ContainerRoot& cd) {
+  if (same_container(src, cs, dst, cd)) return true;
+  if (cs.kind == ContainerKind::kAppGroup &&
+      (cd.kind == ContainerKind::kAppData || cd.kind == ContainerKind::kPluginData))
+    return true;
+  if (cd.kind == ContainerKind::kAppGroup &&
+      (cs.kind == ContainerKind::kAppData || cs.kind == ContainerKind::kPluginData))
+    return true;
+  return false;
 }
 
 bool parent_dir_ok(const char* path, int* err_out) {
@@ -995,6 +1160,9 @@ int publish_container_link(const char* src, const char* dst, int orig_error) {
   if (is_in_hardlink_dir(dst, cd)) return orig_error;
   const bool src_is_backing_path = parse_backing_ino(src, cs, nullptr);
   if (is_in_hardlink_dir(src, cs) && !src_is_backing_path) return orig_error;
+  // Validate the requested source/destination container pair independently of where
+  // the backing inode is currently stored (so cross-app links stay refused after promotion).
+  if (!src_is_backing_path && !container_pair_allowed(src, cs, dst, cd)) return orig_error;
 
   const char* dst_guest = host_to_guest_rel(dst);
   if (!dst_guest) return EIO;
@@ -1229,36 +1397,58 @@ struct MovedAlias {
   ino_t alias_ino = 0;
 };
 
-void collect_aliases_under(const std::string& dir_host, const std::string& old_root,
-                           const std::string& new_root, std::vector<MovedAlias>* out,
-                           int depth = 0) {
-  if (depth > 64) return;
-  DIR* d = opendir(dir_host.c_str());
-  if (!d) return;
-  const bool hide_links = is_container_root(dir_host.c_str());
-  while (dirent* de = readdir(d)) {
-    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-    if (hide_links && !strcmp(de->d_name, kHardLinkDirName.data())) continue;
-    std::string child = dir_host + "/" + de->d_name;
-    struct stat st{};
-    if (lstat(child.c_str(), &st) != 0) continue;
-    if (S_ISDIR(st.st_mode)) {
-      collect_aliases_under(child, old_root, new_root, out, depth + 1);
-    } else if (S_ISLNK(st.st_mode)) {
-      char body_buf[kMax];
-      ino_t alias_ino = 0;
-      if (hardlink_alias_raw(child.c_str(), body_buf, &alias_ino)) {
-        std::string rel_suffix = child.substr(old_root.size());
-        std::string dst_host = new_root + rel_suffix;
-        const char* og = host_to_guest_rel(child.c_str());
-        const char* ng = host_to_guest_rel(dst_host.c_str());
-        if (og && ng) {
-          out->push_back({std::move(child), std::move(dst_host), og, ng, body_buf, alias_ino});
+// Iteratively walks a directory tree using heap storage and a single scratch buffer
+// (avoiding deep recursion on the trap stack) and propagates any traversal error so a
+// move is refused rather than silently skipping aliases in an unvisited subtree.
+int collect_aliases_under(const std::string& dir_host, const std::string& old_root,
+                          const std::string& new_root, std::vector<MovedAlias>* out) {
+  std::vector<std::string> stack;
+  stack.push_back(dir_host);
+  std::vector<char> body_buf(kMax);
+  while (!stack.empty()) {
+    std::string cur = std::move(stack.back());
+    stack.pop_back();
+    DIR* d = opendir(cur.c_str());
+    if (!d) return errno ? errno : EIO;
+    const bool hide_links = is_container_root(cur.c_str());
+    int err = 0;
+    while (true) {
+      errno = 0;
+      dirent* de = readdir(d);
+      if (!de) {
+        if (errno != 0) err = errno;
+        break;
+      }
+      if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+      if (hide_links && !strcmp(de->d_name, kHardLinkDirName.data())) continue;
+      std::string child = cur + "/" + de->d_name;
+      struct stat st{};
+      if (lstat(child.c_str(), &st) != 0) {
+        err = errno ? errno : EIO;
+        break;
+      }
+      if (S_ISDIR(st.st_mode)) {
+        stack.push_back(std::move(child));
+      } else if (S_ISLNK(st.st_mode)) {
+        ino_t alias_ino = 0;
+        if (hardlink_alias_raw(child.c_str(), body_buf.data(), &alias_ino)) {
+          std::string rel_suffix = child.substr(old_root.size());
+          std::string dst_host = new_root + rel_suffix;
+          const char* og = host_to_guest_rel(child.c_str());
+          const char* ng = host_to_guest_rel(dst_host.c_str());
+          if (!og || !ng) {
+            err = EIO;
+            break;
+          }
+          out->push_back(
+              {std::move(child), std::move(dst_host), og, ng, body_buf.data(), alias_ino});
         }
       }
     }
+    closedir(d);
+    if (err != 0) return err;
   }
-  closedir(d);
+  return 0;
 }
 
 bool dir_has_entries(const char* dir_host) {
@@ -1289,6 +1479,29 @@ bool validate_moved_aliases(const std::vector<MovedAlias>& moved) {
   return true;
 }
 
+int reconcile_moved_aliases(std::vector<MovedAlias>& moved) {
+  std::vector<std::string> done;
+  for (auto& m : moved) {
+    bool seen = false;
+    for (const auto& b : done) {
+      if (b == m.body) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      HardlinkMeta meta;
+      if (int e = read_hardlink_meta_path(m.body.c_str(), &meta)) return e;
+      if (int e = reconcile_meta(m.body.c_str(), &meta)) return e;
+      done.push_back(m.body);
+    }
+    struct stat lst{};
+    if (lstat(m.old_host.c_str(), &lst) != 0) return errno;
+    m.alias_ino = lst.st_ino;
+  }
+  return 0;
+}
+
 int promote_moved_aliases(std::vector<MovedAlias>& moved,
                           std::vector<std::pair<std::string, std::string>>& promoted_map) {
   for (auto& m : moved) {
@@ -1296,7 +1509,8 @@ int promote_moved_aliases(std::vector<MovedAlias>& moved,
       if (kv.first == m.body) {
         m.body = kv.second;
         struct stat lst{};
-        if (lstat(m.old_host.c_str(), &lst) == 0) m.alias_ino = lst.st_ino;
+        if (lstat(m.old_host.c_str(), &lst) != 0) return errno;
+        m.alias_ino = lst.st_ino;
         break;
       }
     }
@@ -1312,28 +1526,89 @@ int promote_moved_aliases(std::vector<MovedAlias>& moved,
     promoted_map.emplace_back(m.body, new_body);
     m.body = std::move(new_body);
     struct stat lst{};
-    if (lstat(m.old_host.c_str(), &lst) == 0) m.alias_ino = lst.st_ino;
+    if (lstat(m.old_host.c_str(), &lst) != 0) return errno;
+    m.alias_ino = lst.st_ino;
   }
   return 0;
 }
 
-void update_moved_alias_paths(const std::vector<MovedAlias>& moved) {
-  for (const auto& m : moved) {
-    HardlinkMeta meta;
-    if (read_hardlink_meta_path(m.body.c_str(), &meta) != 0) continue;
-    (void)reconcile_meta(m.body.c_str(), &meta);
-    bool changed = false;
-    for (auto& e : meta.entries) {
-      if (e.alias_ino == static_cast<uint64_t>(m.alias_ino)) {
-        if (e.guest_path != m.new_guest) {
-          e.guest_path = m.new_guest;
-          changed = true;
-        }
+struct StagedBodyRename {
+  std::string body;
+  HardlinkMeta orig_meta;
+  HardlinkMeta final_meta;
+};
+
+// Stages recoverable old (kHlPendingRemove) and new (kHlPendingAdd) alias paths on every
+// affected backing file BEFORE rename(2) mutates the directory tree. On error, rolls back
+// every staged backing file so metadata failures never strand live aliases.
+int stage_moved_alias_paths(const std::vector<MovedAlias>& from_moved,
+                            const std::vector<MovedAlias>& to_moved,
+                            std::vector<StagedBodyRename>* staged_out) {
+  std::vector<const MovedAlias*> all;
+  all.reserve(from_moved.size() + to_moved.size());
+  for (const auto& m : from_moved) all.push_back(&m);
+  for (const auto& m : to_moved) all.push_back(&m);
+  if (all.empty()) return 0;
+
+  std::vector<std::string> bodies;
+  for (const MovedAlias* m : all) {
+    bool found = false;
+    for (const auto& b : bodies) {
+      if (b == m->body) {
+        found = true;
         break;
       }
     }
-    if (changed) (void)write_hardlink_meta(m.body.c_str(), meta);
+    if (!found) bodies.push_back(m->body);
   }
+
+  auto rollback = [&]() {
+    for (const auto& s : *staged_out) (void)write_hardlink_meta(s.body.c_str(), s.orig_meta);
+    staged_out->clear();
+  };
+
+  for (const auto& b : bodies) {
+    HardlinkMeta orig;
+    if (int e = read_hardlink_meta_path(b.c_str(), &orig)) {
+      rollback();
+      return e;
+    }
+    if (int e = reconcile_meta(b.c_str(), &orig)) {
+      rollback();
+      return e;
+    }
+    HardlinkMeta staged = orig;
+    HardlinkMeta committed = orig;
+    for (const MovedAlias* m : all) {
+      if (m->body != b) continue;
+      if (m->old_guest == m->new_guest) continue;
+      bool matched = false;
+      for (auto& e : staged.entries) {
+        if (e.alias_ino == static_cast<uint64_t>(m->alias_ino) && e.state == kHlCommitted) {
+          e.state = kHlPendingRemove;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        rollback();
+        return EIO;
+      }
+      staged.entries.push_back({static_cast<uint64_t>(m->alias_ino), kHlPendingAdd, m->new_guest});
+      for (auto& e : committed.entries) {
+        if (e.alias_ino == static_cast<uint64_t>(m->alias_ino) && e.state == kHlCommitted) {
+          e.guest_path = m->new_guest;
+          break;
+        }
+      }
+    }
+    if (int e = write_hardlink_meta(b.c_str(), staged)) {
+      rollback();
+      return e;
+    }
+    staged_out->push_back({b, std::move(orig), std::move(committed)});
+  }
+  return 0;
 }
 
 }  // namespace
@@ -1689,22 +1964,47 @@ int rename_file(const char* from, const char* to, unsigned flags) {
   if (from_is_alias) {
     const char* og = host_to_guest_rel(from_norm.c_str());
     const char* ng = host_to_guest_rel(to_norm.c_str());
-    if (og && ng) from_moved.push_back({from_norm, to_norm, og, ng, from_body, from_alias_ino});
+    if (!og || !ng) {
+      errno = EXDEV;
+      return -1;
+    }
+    from_moved.push_back({from_norm, to_norm, og, ng, from_body, from_alias_ino});
   } else if (S_ISDIR(from_st.st_mode)) {
-    collect_aliases_under(from_norm, from_norm, to_norm, &from_moved);
+    if (int e = collect_aliases_under(from_norm, from_norm, to_norm, &from_moved)) {
+      errno = e;
+      return -1;
+    }
   }
   if (is_exchange) {
     if (to_is_alias) {
       const char* og = host_to_guest_rel(to_norm.c_str());
       const char* ng = host_to_guest_rel(from_norm.c_str());
-      if (og && ng) to_moved.push_back({to_norm, from_norm, og, ng, to_body, to_alias_ino});
+      if (!og || !ng) {
+        errno = EXDEV;
+        return -1;
+      }
+      to_moved.push_back({to_norm, from_norm, og, ng, to_body, to_alias_ino});
     } else if (S_ISDIR(to_st.st_mode)) {
-      collect_aliases_under(to_norm, to_norm, from_norm, &to_moved);
+      if (int e = collect_aliases_under(to_norm, to_norm, from_norm, &to_moved)) {
+        errno = e;
+        return -1;
+      }
     }
   }
 
   if (!validate_moved_aliases(from_moved) || !validate_moved_aliases(to_moved)) {
     errno = EXDEV;
+    return -1;
+  }
+
+  // Reconcile every affected backing file BEFORE changing any names so a surviving
+  // pending-remove alias or interrupted promotion is resolved while old paths still exist.
+  if (int e = reconcile_moved_aliases(from_moved)) {
+    errno = e;
+    return -1;
+  }
+  if (int e = reconcile_moved_aliases(to_moved)) {
+    errno = e;
     return -1;
   }
 
@@ -1718,8 +2018,17 @@ int rename_file(const char* from, const char* to, unsigned flags) {
     return -1;
   }
 
+  std::vector<StagedBodyRename> staged_renames;
+  if (int e = stage_moved_alias_paths(from_moved, to_moved, &staged_renames)) {
+    errno = e;
+    return -1;
+  }
+  auto rollback_staged = [&]() {
+    for (const auto& s : staged_renames) (void)write_hardlink_meta(s.body.c_str(), s.orig_meta);
+  };
+
   if (flags == 0 && to_is_alias) {
-    // Re-check `to` in case promotion retargeted its backing file.
+    // Re-check `to` in case reconciliation or promotion retargeted its backing file.
     to_is_alias = hardlink_alias_raw(to, to_body, &to_alias_ino);
   }
 
@@ -1742,6 +2051,7 @@ int rename_file(const char* from, const char* to, unsigned flags) {
       last_guest = to_meta.entries[idx].guest_path;
       to_meta.entries[idx].state = kHlPendingRemove;
       if (int e = write_hardlink_meta(to_body, to_meta)) {
+        rollback_staged();
         errno = e;
         return -1;
       }
@@ -1752,6 +2062,7 @@ int rename_file(const char* from, const char* to, unsigned flags) {
         to_meta.entries[idx].state = kHlCommitted;
         (void)write_hardlink_meta(to_body, to_meta);
       }
+      rollback_staged();
       errno = err;
       return -1;
     }
@@ -1768,12 +2079,77 @@ int rename_file(const char* from, const char* to, unsigned flags) {
       }
     }
   } else {
-    if (raw() != 0) return -1;
+    if (raw() != 0) {
+      int err = errno;
+      rollback_staged();
+      errno = err;
+      return -1;
+    }
   }
 
-  update_moved_alias_paths(from_moved);
-  update_moved_alias_paths(to_moved);
+  for (const auto& s : staged_renames) {
+    (void)write_hardlink_meta(s.body.c_str(), s.final_meta);
+  }
   return 0;
+}
+
+void reconcile_container_hardlinks(const char* container_root_host) {
+  if (!container_root_host || !is_container_root(container_root_host)) return;
+  HardlinkLock lock;
+  if (!lock.ok()) return;
+  std::string dir(container_root_host);
+  while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+  dir += "/";
+  dir.append(kHardLinkDirName.data(), kHardLinkDirName.size());
+  DIR* d = opendir(dir.c_str());
+  if (!d) return;
+  std::vector<std::string> names;
+  while (dirent* de = readdir(d)) {
+    if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0)
+      names.emplace_back(de->d_name);
+  }
+  closedir(d);
+
+  for (const auto& name : names) {
+    std::string entry = dir + "/" + name;
+    struct stat st{};
+    if (lstat(entry.c_str(), &st) != 0) continue;
+    if (S_ISREG(st.st_mode)) {
+      HardlinkMeta meta;
+      if (read_hardlink_meta_path(entry.c_str(), &meta) != 0) continue;
+      if (meta.has_pending()) {
+        (void)reconcile_meta(entry.c_str(), &meta);
+      } else if (meta.live_count() == 0) {
+        (void)unlink(entry.c_str());
+      }
+    } else if (S_ISLNK(st.st_mode)) {
+      // Reclaim stale pre-exchange or completed-promotion forwarding symlinks.
+      char target[kMax];
+      const ssize_t n = readlink(entry.c_str(), target, sizeof target - 1);
+      bool keep = false;
+      if (n > 0 && target[0] == '/') {
+        target[n] = '\0';
+        char fwd_host[kMax];
+        if (to_host(target, fwd_host) && strcmp(fwd_host, entry.c_str()) != 0) {
+          HardlinkMeta meta;
+          if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
+            if (meta.has_pending()) (void)reconcile_meta(fwd_host, &meta);
+            if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
+              const char* entry_guest = host_to_guest_rel(entry.c_str());
+              for (const auto& e : meta.entries) {
+                if (e.state == kHlPendingPromote && entry_guest && e.guest_path == entry_guest) {
+                  keep = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!keep) (void)unlink(entry.c_str());
+    }
+  }
+  (void)rmdir(dir.c_str());
 }
 
 }  // namespace idroid::path

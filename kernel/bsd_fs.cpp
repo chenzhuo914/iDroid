@@ -2650,8 +2650,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool byfd = n == B_fclonefileat;
       uint32_t fl = static_cast<uint32_t>(a[byfd ? 3 : 4]);
       if (byfd) {
+        const int src_fd = static_cast<int>(a[0]);
+        struct stat fd_st{};
+        if (fstat(src_fd, &fd_st) != 0) { *out = Sys::fail(d::err(errno)); return true; }
         char g[path::kMax];
-        if ((e = fd_guest_path(static_cast<int>(a[0]), g)) || (e = path::resolve(g, true, hp))) { *out = Sys::fail(e); return true; }
+        if ((e = fd_guest_path(src_fd, g)) || (e = path::resolve(g, true, hp))) { *out = Sys::fail(e); return true; }
+        struct stat hp_st{};
+        if (lstat(hp, &hp_st) != 0 || hp_st.st_dev != fd_st.st_dev || hp_st.st_ino != fd_st.st_ino) {
+          *out = Sys::fail(d::ENOENT_);
+          return true;
+        }
       } else if ((e = at(static_cast<int64_t>(a[0]), a[1], !(fl & 1), hp))) {
         *out = Sys::fail(e);
         return true;
@@ -2686,12 +2694,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         int r = rmdir(hp);
         if (r != 0 && errno == ENOTEMPTY && path::is_container_root(hp)) {
-          char links_dir[path::kMax];
-          int nlen = snprintf(links_dir, sizeof links_dir, "%s/.idroid-links", hp);
-          if (nlen > 0 && static_cast<size_t>(nlen) < sizeof links_dir && rmdir(links_dir) == 0)
-            r = rmdir(hp);
-          else
-            errno = ENOTEMPTY;
+          path::reconcile_container_hardlinks(hp);
+          r = rmdir(hp);
         }
         *out = host(r);
       }
@@ -2709,7 +2713,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
-      *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      if (rmd) {
+        int r = rmdir(hp);
+        if (r != 0 && errno == ENOTEMPTY && path::is_container_root(hp)) {
+          path::reconcile_container_hardlinks(hp);
+          r = rmdir(hp);
+        }
+        *out = host(r);
+      } else {
+        *out = unlink_file(hp);
+      }
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
@@ -2757,17 +2770,33 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const uint32_t fl = isat ? static_cast<uint32_t>(a[4]) : 0;
       const bool follow = !isat || (fl & d::AT_SYMLINK_FOLLOW_);
       const bool no_links = fl & d::AT_SYMLINK_NOFOLLOW_ANY_;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], follow, hp, nullptr, no_links)) ||
+      char gsrc[path::kMax] = {};
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], follow, hp, gsrc, no_links)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) {
         *out = Sys::fail(e);
         return true;
       }
+      // Retain the requested source alias path (in its guest container) so cross-app
+      // Data/Application -> Data/Application links stay refused even after AppGroup promotion.
+      char fallback_src[path::kMax];
+      snprintf(fallback_src, sizeof fallback_src, "%s", hp);
       // Where Android denied a hard link, link_fallback made aliases to one backing file
       // (WebKit cache blobs or container hard links). Such a link stands for the file the
       // hard link would have named, so the body is linked again, whatever AT_SYMLINK_FOLLOW says.
       char alias[path::kMax];
-      if (!follow && (path::blob_alias(hp, alias) || path::hardlink_alias(hp, alias)))
+      if (!follow && path::blob_alias(hp, alias)) {
         snprintf(hp, sizeof hp, "%s", alias);
+        snprintf(fallback_src, sizeof fallback_src, "%s", alias);
+      } else if (!follow && path::hardlink_alias(hp, alias)) {
+        snprintf(hp, sizeof hp, "%s", alias);
+      } else if (follow && path::is_hardlink_backing(hp) && gsrc[0] == '/') {
+        const size_t rlen = path::root_len();
+        const bool root_slash = rlen == 1 && path::root()[0] == '/';
+        int nlen = root_slash ? snprintf(fallback_src, sizeof fallback_src, "%s", gsrc)
+                              : snprintf(fallback_src, sizeof fallback_src, "%s%s", path::root(), gsrc);
+        if (nlen <= 0 || static_cast<size_t>(nlen) >= sizeof fallback_src)
+          snprintf(fallback_src, sizeof fallback_src, "%s", hp);
+      }
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
         *out = Sys::fail(d::EPERM_);
         return true;
@@ -2778,7 +2807,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (crosses_fold_mount(hp, hp2)) { *out = Sys::fail(d::EXDEV_); return true; }
       if (!path::is_hardlink_backing(hp) && link(hp, hp2) == 0) *out = Sys::ok();
       else {
-        e = path::link_fallback(hp, hp2, path::is_hardlink_backing(hp) ? EACCES : errno);
+        e = path::link_fallback(fallback_src, hp2, path::is_hardlink_backing(hp) ? EACCES : errno);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
       return true;
