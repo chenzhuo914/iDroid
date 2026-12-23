@@ -197,7 +197,8 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 // Resolves (dirfd, path) to a host path. st_out and have_st, when given, take the final
 // component's metadata where the resolver had it (path::resolve_stat).
 int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
-            struct stat* st_out = nullptr, bool* have_st = nullptr, bool no_link_anywhere = false) {
+            struct stat* st_out = nullptr, bool* have_st = nullptr, bool no_link_anywhere = false,
+            char* guest_out = nullptr) {
   if (have_st) *have_st = false;
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
@@ -208,8 +209,8 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
     b = base;
   }
   if (st_out && have_st && !no_link_anywhere)
-    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b);
-  return path::resolve(gpth, follow, host_out, nullptr, b, no_link_anywhere);
+    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, b, guest_out);
+  return path::resolve(gpth, follow, host_out, guest_out, b, no_link_anywhere);
 }
 
 // The app container UUID changes on install. A bundle with the same name must
@@ -853,9 +854,10 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
   for (int attempt = 0; attempt < 4; ++attempt) {
-    char host_path[path::kMax];
+    char host_path[path::kMax], guest_path[path::kMax];
     bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-    if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+    if (int e = at_path(dirfd, p, follow, host_path, nullptr, nullptr, false, guest_path))
+      return Sys::fail(e);
     if (!follow) {
       char alias[path::kMax];
       if (path::hardlink_alias(host_path, alias)) snprintf(host_path, sizeof host_path, "%s", alias);
@@ -872,7 +874,9 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     // final component to a symlink after path::resolve() cannot open or truncate its target.
     if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
     const bool destructive = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND));
-    if (sandbox::host_path_denied(host_path, destructive)) return Sys::fail(d::EPERM_);
+    // Evaluate sandbox grants against the resolved guest-visible alias path so file-specific
+    // or subtree extensions survive hard-link conversion and AppGroup promotion.
+    if (sandbox::guest_path_denied(guest_path, destructive)) return Sys::fail(d::EPERM_);
     if ((lflags & O_DIRECTORY) && sandbox::profile_vault_denied(host_path, -1)) return Sys::fail(d::EPERM_);
     // Under /Volumes, checked with its folder pinned against an attach placing a volume there
     // (pin_volume_path, VolumePin), and opened through that folder (open_name) with nothing held.
@@ -1024,7 +1028,10 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (!opening) return Sys::fail(d::EBUSY_);
     int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
                   : checked_write_open(open_name, lflags, create_mode, creating);
-    if (fd < 0 && resolved_backing && (errno == ENOENT || errno == ELOOP) && attempt < 3) continue;
+    if (fd < 0 && (errno == ENOENT || errno == ELOOP) && attempt < 3) {
+      char alias_check[path::kMax];
+      if (resolved_backing || path::hardlink_alias(host_path, alias_check)) continue;
+    }
     if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
       if (int error = download::lock_writer(fd, host_path)) {
         close(fd);
@@ -3245,18 +3252,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
       // file's ACL. No file here has one: its size comes back 0.
-      char hp[path::kMax];
+      char hp[path::kMax], gpath[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
       struct stat st;
       bool have_st = false;
-      if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
-                         : path::resolve(gstr(a[0]), false, hp))
+      if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st, nullptr, gpath)
+                         : path::resolve(gstr(a[0]), false, hp, gpath))
         return Sys::fail(e);
       if (!follow) {
         char alias[path::kMax];
         if (path::hardlink_alias(hp, alias)) snprintf(hp, sizeof hp, "%s", alias);
       }
-      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
+      if (sandbox::guest_path_denied(gpath, false)) return Sys::fail(d::EPERM_);
       Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
       uint64_t zero = 0;
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3] &&
@@ -3273,7 +3280,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return r;
     }
     case B_fstatat64: {
-      char hp[path::kMax];
+      char hp[path::kMax], gpath[path::kMax];
       if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
       // AT_FDONLY: XNU stats the descriptor and ignores the name, which may be NULL (mds
       // checks each volume it indexes with fstatat(fd, NULL, &st, AT_REALDEV | AT_FDONLY)).
@@ -3291,7 +3298,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       struct stat st;
       bool have_st = false;
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
-                          follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
+                          follow ? &st : nullptr, follow ? &have_st : nullptr, no_links, gpath))
         return Sys::fail(e);
       if (!follow) {
         char alias[path::kMax];
@@ -3299,11 +3306,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
-      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
+      if (sandbox::guest_path_denied(gpath, false)) return Sys::fail(d::EPERM_);
       return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
     }
     case B_access: case B_faccessat: {
-      char hp[path::kMax];
+      char hp[path::kMax], gpath[path::kMax];
       // faccessat's flags: AT_EACCESS, and AT_SYMLINK_NOFOLLOW, which asks about a
       // link itself and not what it names (a link that names nothing is there). XNU takes
       // AT_SYMLINK_NOFOLLOW_ANY (0x800), AT_RESOLVE_BENEATH (0x2000) and AT_UNIQUE (0x8000)
@@ -3319,8 +3326,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
       const bool as_dir = path::names_directory(asked);
       bool link_itself = (aflags & (d::AT_SYMLINK_NOFOLLOW_ | d::AT_SYMLINK_NOFOLLOW_ANY_)) && !as_dir;
-      int e = n == B_access ? path::resolve(asked, true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp, nullptr, nullptr, no_links);
+      int e = n == B_access ? path::resolve(asked, true, hp, gpath)
+                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp, nullptr, nullptr, no_links, gpath);
       if (e) return Sys::fail(e);
       if (link_itself) {
         char alias[path::kMax];
@@ -3343,7 +3350,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
       if ((amode & W_OK) && d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
-      if (sandbox::host_path_denied(hp, (amode & W_OK) != 0)) return Sys::fail(d::EPERM_);
+      if (sandbox::guest_path_denied(gpath, (amode & W_OK) != 0)) return Sys::fail(d::EPERM_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       // The link itself was asked about: it is there, and a link's own mode refuses nobody.
       if (link_itself && lstat(hp, &lst) == 0 && S_ISLNK(lst.st_mode)) return Sys::ok();
@@ -3374,8 +3381,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           name = reinterpret_cast<const char*>(buf.data() + off);
         }
         int32_t res = d::EINVAL_;
-        char hp[path::kMax];
-        if (name && !(res = path::resolve(name, true, hp))) {
+        char hp[path::kMax], gpath[path::kMax];
+        if (name && !(res = path::resolve(name, true, hp, gpath))) {
           int mode = 0;
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
@@ -3385,7 +3392,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           constexpr int32_t kWrites = (1 << 10) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 16) |
                                       (1 << 18) | (1 << 20) | 2;
           if (flags & kWrites) mode |= W_OK;
-          if (sandbox::host_path_denied(hp, (mode & W_OK) != 0)) res = d::EPERM_;
+          if (sandbox::guest_path_denied(gpath, (mode & W_OK) != 0)) res = d::EPERM_;
           else if ((mode & W_OK) && d::is_read_only_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
         }
@@ -3400,12 +3407,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int e = n == B_readlink ? path::resolve(gstr(a[0]), false, hp)
                               : at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
       if (e) return Sys::fail(e);
-      char alias[path::kMax];
-      if (path::hardlink_alias(hp, alias)) {
-        if (sandbox::host_path_denied(alias, false)) return Sys::fail(d::EPERM_);
-        return Sys::fail(d::EINVAL_);
-      }
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
+      char alias[path::kMax];
+      if (path::hardlink_alias(hp, alias)) return Sys::fail(d::EINVAL_);
       return n == B_readlink ? host(readlink(hp, gp<char>(a[1]), a[2]))
                              : host(readlink(hp, gp<char>(a[2]), a[3]));
     }
@@ -4312,8 +4316,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char guest[path::kMax], local[path::kMax];
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
-        char host[path::kMax];
-        if (int e = path::resolve(guest, true, host)) {
+        char host[path::kMax], canon_guest[path::kMax];
+        if (int e = path::resolve(guest, true, host, canon_guest)) {
           *err_out = e;
           *stale_out = (e == d::ENOENT_ || e == d::ENOTDIR_);
           return -1;
@@ -4326,7 +4330,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         };
         const bool want_write =
             (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
-        if (sandbox::host_path_denied(host, want_write)) {
+        if (sandbox::guest_path_denied(canon_guest, want_write)) {
           *err_out = d::EPERM_;
           *stale_out = path_stale();
           return -1;

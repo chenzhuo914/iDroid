@@ -590,8 +590,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 }
 
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
-                 bool* have_st, const char* base) {
-  return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
+                 bool* have_st, const char* base, char* guest_out) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, false, st_out, have_st);
 }
 
 namespace {
@@ -1536,6 +1536,36 @@ int publish_blob(int fd, const char* src, const char* dst) {
   return error;
 }
 
+// Checks whether a symlink inside .idroid-links/ is still referenced as kHlPendingPromote
+// by its target backing file (reconciling the target first). Unlinks stale forwarding or
+// staging symlinks and returns false when none remains live. Must be called under HardlinkLock.
+bool check_or_reclaim_links_symlink(const char* entry) {
+  char target[kMax];
+  const ssize_t n = readlink(entry, target, sizeof target - 1);
+  bool keep = false;
+  if (n > 0 && target[0] == '/') {
+    target[n] = '\0';
+    char fwd_host[kMax];
+    if (to_host(target, fwd_host) && strcmp(fwd_host, entry) != 0) {
+      HardlinkMeta meta;
+      if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
+        if (meta.has_pending()) (void)reconcile_meta(fwd_host, &meta);
+        if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
+          const char* entry_guest = host_to_guest_rel(entry);
+          for (const auto& e : meta.entries) {
+            if (e.state == kHlPendingPromote && entry_guest && e.guest_path == entry_guest) {
+              keep = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!keep) (void)unlink(entry);
+  return keep;
+}
+
 struct MovedAlias {
   std::string old_host;
   std::string new_host;
@@ -1619,13 +1649,15 @@ int collect_aliases_under(const std::string& dir_host, const std::string& old_ro
               err = EXDEV;
               break;
             }
-          } else if (S_ISLNK(bst.st_mode) && strncmp(bn.c_str(), ".stage-", 7) != 0) {
-            // Forwarding symlink from an active/interrupted promotion.
-            err = EXDEV;
-            break;
+          } else if (S_ISLNK(bst.st_mode)) {
+            if (check_or_reclaim_links_symlink(bp.c_str())) {
+              err = EXDEV;
+              break;
+            }
           }
         }
         if (err != 0) break;
+        (void)rmdir(links_dir.c_str());
         continue;
       }
       std::string child = cur + "/" + de->d_name;
@@ -2364,30 +2396,7 @@ void reconcile_container_hardlinks(const char* container_root_host) {
         (void)unlink(entry.c_str());
       }
     } else if (S_ISLNK(st.st_mode)) {
-      // Reclaim stale pre-exchange or completed-promotion forwarding symlinks.
-      char target[kMax];
-      const ssize_t n = readlink(entry.c_str(), target, sizeof target - 1);
-      bool keep = false;
-      if (n > 0 && target[0] == '/') {
-        target[n] = '\0';
-        char fwd_host[kMax];
-        if (to_host(target, fwd_host) && strcmp(fwd_host, entry.c_str()) != 0) {
-          HardlinkMeta meta;
-          if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
-            if (meta.has_pending()) (void)reconcile_meta(fwd_host, &meta);
-            if (read_hardlink_meta_path(fwd_host, &meta) == 0) {
-              const char* entry_guest = host_to_guest_rel(entry.c_str());
-              for (const auto& e : meta.entries) {
-                if (e.state == kHlPendingPromote && entry_guest && e.guest_path == entry_guest) {
-                  keep = true;
-                  break;
-                }
-              }
-            }
-          }
-        }
-      }
-      if (!keep) (void)unlink(entry.c_str());
+      (void)check_or_reclaim_links_symlink(entry.c_str());
     }
   }
   (void)rmdir(dir.c_str());

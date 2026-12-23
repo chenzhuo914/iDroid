@@ -25,6 +25,7 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
+#include "../../kernel/sandbox.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -1434,12 +1435,20 @@ int main() {
                unlink(f1.c_str()) == 0 && access(body, F_OK) == 0 &&
                rmdir(app_rm_host.c_str()) == -1 && errno == ENOTEMPTY;
         path::reconcile_container_hardlinks(app_rm_host.c_str());
-        ok_f = ok_f && access(body, F_OK) != 0 && rmdir(app_rm_host.c_str()) == 0;
+        auto gone = [](const std::string& path_s) {
+          struct stat lst{};
+          return lstat(path_s.c_str(), &lst) == -1 && errno == ENOENT;
+        };
+        ok_f = ok_f && gone(body) && rmdir(app_rm_host.c_str()) == 0;
       }
 
       // (h) Interrupted promotion: F_GETPATH must never expose .idroid-links/<ino> from
       // kHlPendingPromote, private .stage-* symlinks are cleaned up, and recovery is safe
       // even if interrupted mid-retargeting.
+      auto gone = [](const std::string& path_s) {
+        struct stat lst{};
+        return lstat(path_s.c_str(), &lst) == -1 && errno == ENOENT;
+      };
       {
         std::string p1 = host_of(app1 + "/Documents/prom_fgp1.bin");
         std::string p2 = host_of(app1 + "/Documents/prom_fgp2.bin");
@@ -1497,15 +1506,16 @@ int main() {
                                app1 + "/Documents/prom_fgp2.bin"}}) &&
                rename(mid_tmp.c_str(), p1.c_str()) == 0;
         // Trigger full recovery via link_fallback; verify both aliases survive, old_body and
-        // leftover .stage-* are gone, and no .idroid-hl-* exists in Documents.
+        // leftover .stage-* are truly unlinked (lstat ENOENT, not access()), and no staging
+        // files remain.
         std::string p3 = host_of(grp1 + "/Media/prom_fgp3.bin");
         ok_f = ok_f && path::link_fallback(p1.c_str(), p3.c_str(), EACCES) == 0 &&
                stat_guest(app1 + "/Documents/prom_fgp1.bin", &s1) && s1.st_ino == sb.st_ino &&
                s1.st_nlink == 3 && stat_guest(app1 + "/Documents/prom_fgp2.bin", &s2) &&
                s2.st_ino == sb.st_ino && s2.st_nlink == 3 &&
-               access(old_body, F_OK) != 0 && access(leftover_stage.c_str(), F_OK) != 0 &&
+               gone(old_body) && gone(leftover_stage) &&
                path::unlink_file(p1.c_str()) == 0 && path::unlink_file(p2.c_str()) == 0 &&
-               path::unlink_file(p3.c_str()) == 0 && access(new_body.c_str(), F_OK) != 0;
+               path::unlink_file(p3.c_str()) == 0 && gone(new_body);
       }
 
       // (i) Unlink and rename-overwrite as the FIRST recovery operation on an unretargeted
@@ -1534,8 +1544,7 @@ int main() {
                                app1 + "/Documents/prom_unlk1.bin"}}) &&
                symlink(nbg.c_str(), nb.c_str()) == 0 &&
                syscall(SYS_renameat2, AT_FDCWD, ob, AT_FDCWD, nb.c_str(), 2) == 0 &&
-               path::unlink_file(u1.c_str()) == 0 && access(nb.c_str(), F_OK) != 0 &&
-               access(ob, F_OK) != 0;
+               path::unlink_file(u1.c_str()) == 0 && gone(nb) && gone(ob);
 
         // Case 2: rename-overwrite on one of two unretargeted aliases decrements nlink to 1.
         std::string o1 = host_of(app1 + "/Documents/prom_ovw1.bin");
@@ -1565,7 +1574,7 @@ int main() {
                path::rename_file(osrc.c_str(), o1.c_str(), 0) == 0 &&
                stat_guest(app1 + "/Documents/prom_ovw2.bin", &s2) && s2.st_ino == so_b.st_ino &&
                s2.st_nlink == 1 && path::unlink_file(o2.c_str()) == 0 &&
-               access(nb.c_str(), F_OK) != 0 && unlink(o1.c_str()) == 0;
+               gone(nb) && gone(ob) && unlink(o1.c_str()) == 0;
       }
 
       // (j) Moving an AppGroup root when only an external app alias references its backing
@@ -1634,7 +1643,8 @@ int main() {
       // (l) Read-only parent of g_root falls back to a single root-shared lock inside
       // Containers (never per-boot g_shm), serializing processes with distinct scratch dirs.
       {
-        char ro_parent[] = "/tmp/idroid-ro-lock-XXXXXX";
+        char ro_parent[path::kMax];
+        snprintf(ro_parent, sizeof ro_parent, "%s/idroid-ro-lock-XXXXXX", tmp);
         bool ok_l = (mkdtemp(ro_parent) != nullptr);
         std::string subroot = std::string(ro_parent) + "/root";
         std::string sub_app = subroot + "/private/var/mobile/Containers/Data/Application/APP_RO";
@@ -1714,6 +1724,118 @@ int main() {
         }
         rmdir(ro_parent);
         ok_f = ok_f && ok_l;
+      }
+
+      // (m) File-specific sandbox extension survives hard-link conversion and AppGroup
+      // promotion when evaluated against the resolved guest-visible alias path, while a
+      // sibling alias outside the granted path remains denied.
+      {
+        std::string g_photo = app1 + "/Documents/sb_photo.jpg";
+        std::string g_other = app1 + "/tmp/sb_copy.jpg";
+        std::string g_grp = grp1 + "/Media/sb_shared.jpg";
+        std::string h_photo = host_of(g_photo), h_other = host_of(g_other), h_grp = host_of(g_grp);
+        int fd = open(h_photo.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { (void)write(fd, "sb", 2); close(fd); }
+        idroid::sandbox::ExtensionTable exts;
+        exts.add(idroid::sandbox::Access::kReadOnly, g_photo.c_str());
+        auto allowed_for_app2 = [&](const std::string& guest_req, bool write) -> bool {
+          char hp_out[path::kMax] = {}, gp_out[path::kMax] = {};
+          struct stat st_out{};
+          bool have = false;
+          if (path::resolve_stat(guest_req.c_str(), true, hp_out, &st_out, &have, nullptr, gp_out) != 0)
+            return false;
+          char norm[idroid::sandbox::kMaxSubjectLen];
+          if (!idroid::sandbox::target_requires_extension(app2.c_str(), gp_out, norm, sizeof norm))
+            return true;
+          return exts.allows(norm, write);
+        };
+        // Before conversion, after same-container link, and after AppGroup promotion:
+        ok_f = ok_f && allowed_for_app2(g_photo, false) && !allowed_for_app2(g_photo, true) &&
+               path::link_fallback(h_photo.c_str(), h_other.c_str(), EACCES) == 0 &&
+               allowed_for_app2(g_photo, false) && !allowed_for_app2(g_photo, true) &&
+               !allowed_for_app2(g_other, false) &&
+               path::link_fallback(h_photo.c_str(), h_grp.c_str(), EACCES) == 0 &&
+               allowed_for_app2(g_photo, false) && !allowed_for_app2(g_photo, true) &&
+               !allowed_for_app2(g_other, false) &&
+               path::unlink_file(h_photo.c_str()) == 0 && path::unlink_file(h_other.c_str()) == 0 &&
+               path::unlink_file(h_grp.c_str()) == 0;
+      }
+
+      // (n) Stale forwarding symlink left after committed promotion does not block moving
+      // the old application container once all aliases are gone.
+      {
+        std::string app_stale = "/private/var/mobile/Containers/Data/Application/APP_STALE";
+        std::string app_stale2 = "/private/var/mobile/Containers/Data/Application/APP_STALE2";
+        std::string hs = host_of(app_stale), hs2 = host_of(app_stale2);
+        ok_f = ok_f && mkdir(hs.c_str(), 0755) == 0;
+        std::string f1 = hs + "/f1.bin", g1 = host_of(grp1 + "/Media/stale_g1.bin");
+        int fd = open(f1.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { (void)write(fd, "st", 2); close(fd); }
+        char nb[path::kMax] = {};
+        struct stat snb{};
+        ok_f = ok_f && path::link_fallback(f1.c_str(), g1.c_str(), EACCES) == 0 &&
+               path::hardlink_alias(g1.c_str(), nb) && lstat(nb, &snb) == 0 &&
+               path::unlink_file(f1.c_str()) == 0;
+        // Recreate a stale forwarding symlink in APP_STALE/.idroid-links/<ino> pointing to
+        // the committed AppGroup backing file (which has no kHlPendingPromote).
+        std::string old_links = hs + "/.idroid-links";
+        std::string stale_fwd = old_links + "/" + std::to_string(snb.st_ino);
+        std::string nb_guest = grp1 + "/.idroid-links/" + std::to_string(snb.st_ino);
+        ok_f = ok_f && (mkdir(old_links.c_str(), 0700) == 0 || errno == EEXIST) &&
+               symlink(nb_guest.c_str(), stale_fwd.c_str()) == 0 &&
+               path::rename_file(hs.c_str(), hs2.c_str(), 0) == 0 &&
+               gone(hs2 + "/.idroid-links/" + std::to_string(snb.st_ino)) &&
+               rmdir(hs2.c_str()) == 0 && path::unlink_file(g1.c_str()) == 0 && gone(nb);
+      }
+
+      // (o) Synchronized open-vs-first-link retry: opening a regular container file while
+      // another thread converts it into an internal hard-link alias never fails with ENOENT/ELOOP.
+      {
+        for (int round = 0; round < 30 && ok_f; ++round) {
+          std::string a_rel = app1 + "/Documents/first_open_" + std::to_string(round);
+          std::string b_rel = app1 + "/tmp/first_open_" + std::to_string(round);
+          std::string a_h = host_of(a_rel), b_h = host_of(b_rel);
+          int fd = open(a_h.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+          if (fd >= 0) { (void)write(fd, "open", 4); close(fd); }
+          struct stat sorig{};
+          ok_f = ok_f && lstat(a_h.c_str(), &sorig) == 0;
+          std::atomic<bool> ready{false}, stop{false}, open_err{false};
+          std::thread opener([&]() {
+            ready.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+              int ofd = -1;
+              for (int attempt = 0; attempt < 4; ++attempt) {
+                char rhost[path::kMax] = {};
+                if (path::resolve(a_rel.c_str(), true, rhost) != 0) {
+                  open_err.store(true, std::memory_order_relaxed);
+                  break;
+                }
+                const bool backing = path::is_hardlink_backing(rhost);
+                ofd = open(rhost, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                if (ofd >= 0) break;
+                char ac[path::kMax];
+                if ((errno == ENOENT || errno == ELOOP) && attempt < 3 &&
+                    (backing || path::hardlink_alias(rhost, ac)))
+                  continue;
+                open_err.store(true, std::memory_order_relaxed);
+                break;
+              }
+              if (ofd >= 0) {
+                struct stat fst{};
+                if (fstat(ofd, &fst) != 0 || fst.st_ino != sorig.st_ino)
+                  open_err.store(true, std::memory_order_relaxed);
+                close(ofd);
+              }
+              if (open_err.load(std::memory_order_relaxed)) break;
+            }
+          });
+          while (!ready.load(std::memory_order_acquire)) {}
+          ok_f = ok_f && path::link_fallback(a_h.c_str(), b_h.c_str(), EACCES) == 0;
+          stop.store(true, std::memory_order_release);
+          opener.join();
+          ok_f = ok_f && !open_err.load(std::memory_order_relaxed) &&
+                 path::unlink_file(a_h.c_str()) == 0 && path::unlink_file(b_h.c_str()) == 0;
+        }
       }
 
       if (!ok_f) {
