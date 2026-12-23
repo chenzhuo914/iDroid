@@ -349,7 +349,7 @@ static void test_hw_optional_features() {
   // Exercise an 8-byte int64_t buffer (as .NET's cpufeatures.c passes to sysctlbyname)
   // as well as a 4-byte int32_t buffer, and verify the returned length is 4 bytes.
   for (const auto& tc : cases) {
-    const Entry* e = by_name(tc.name, strlen(tc.name));
+    const Entry* e = by_hw_optional_name(tc.name, strlen(tc.name));
     char what[96];
     snprintf(what, sizeof what, "%s exists and matches host HWCAP", tc.name);
     if (!e) {
