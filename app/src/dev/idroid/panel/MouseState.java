@@ -27,6 +27,14 @@ final class MouseState {
                 || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
     }
 
+    /** Whether an Android InputDevice belongs in the panel's mouse inventory.
+     * Built-in non-external devices (such as fingerprint or key drivers that also
+     * advertise SOURCE_MOUSE) are excluded, matching Keyboard.isKeyboard, so they
+     * cannot hold pointer capture and disable pen tablets. */
+    static boolean isMouseDevice(boolean virtual, boolean enabled, boolean external, int sources) {
+        return !virtual && enabled && external && mouseSource(sources);
+    }
+
     // Unlike a device's combined capabilities, this is the source of one
     // event. A composite's touch and joystick axes must stay on their paths.
     static boolean mouseEventSource(int source) {

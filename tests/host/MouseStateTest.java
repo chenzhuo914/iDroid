@@ -83,6 +83,25 @@ public final class MouseStateTest implements MouseState.Output {
         int pen = InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_STYLUS;
         check(!MouseState.mouseSource(pen), "a pen tablet's mouse collection must not capture the stylus");
         check(MouseState.mouseSource(InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE), "the same device without the stylus is a mouse");
+        int kbdMouse = InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE;
+        check(MouseState.isMouseDevice(false, true, true, InputDevice.SOURCE_MOUSE),
+                "external mouse is admitted");
+        check(MouseState.isMouseDevice(false, true, true, InputDevice.SOURCE_MOUSE_RELATIVE),
+                "external captured mouse is admitted");
+        check(MouseState.isMouseDevice(false, true, true, kbdMouse),
+                "external composite keyboard+mouse is admitted");
+        check(!MouseState.isMouseDevice(false, true, false, kbdMouse),
+                "built-in device advertising KEYBOARD|MOUSE must not claim pointer capture");
+        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE),
+                "built-in device advertising SOURCE_MOUSE is excluded");
+        check(!MouseState.isMouseDevice(false, true, false, InputDevice.SOURCE_MOUSE_RELATIVE),
+                "built-in device advertising SOURCE_MOUSE_RELATIVE is excluded");
+        check(!MouseState.isMouseDevice(false, true, true, pen),
+                "external pen tablet is excluded from mouse inventory");
+        check(!MouseState.isMouseDevice(true, true, true, InputDevice.SOURCE_MOUSE),
+                "virtual mouse is excluded");
+        check(!MouseState.isMouseDevice(false, false, true, InputDevice.SOURCE_MOUSE),
+                "disabled external mouse is excluded");
         check(MouseState.mouseTool(MotionEvent.TOOL_TYPE_MOUSE), "a mouse tool stays on the mouse path");
         check(!MouseState.mouseTool(MotionEvent.TOOL_TYPE_STYLUS), "a stylus tool never rides the mouse path");
         check(!MouseState.mouseTool(MotionEvent.TOOL_TYPE_ERASER), "an eraser tool never rides the mouse path");

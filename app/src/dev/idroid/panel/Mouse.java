@@ -18,8 +18,10 @@ final class Mouse {
         List<MouseState.Device> result = new ArrayList<>();
         for (int id : ids) {
             InputDevice d = InputDevice.getDevice(id);
-            if (d == null || d.isVirtual() || (Build.VERSION.SDK_INT >= 27 && !d.isEnabled())
-                    || !MouseState.mouseSource(d.getSources())) continue;
+            if (d == null || !MouseState.isMouseDevice(d.isVirtual(),
+                    Build.VERSION.SDK_INT < 27 || d.isEnabled(),
+                    Build.VERSION.SDK_INT < 29 || d.isExternal(),
+                    d.getSources())) continue;
             int source = d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
                     ? InputDevice.SOURCE_MOUSE_RELATIVE : InputDevice.SOURCE_MOUSE;
             result.add(new MouseState.Device(id, d.getVendorId(), d.getProductId(), d.getDescriptor(), d.getName(),
