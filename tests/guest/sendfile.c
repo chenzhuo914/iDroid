@@ -87,6 +87,18 @@ static void check_errors(int file, const char* path, int sv[2]) {
   struct iovec iov = {(void*)"x", 1};
   struct sf_hdtr none = {.headers = &iov, .hdr_cnt = 0};
   fails(file, sv[0], 0, &len, &none, 0, EINVAL);
+  struct iovec bad_hdr_iov[2] = {{(void*)"x", 1}, {(void*)1, 1}};
+  struct sf_hdtr bad_hdr = {.headers = bad_hdr_iov, .hdr_cnt = 2};
+  fails(file, sv[0], 0, &len, &bad_hdr, 0, EFAULT);
+  drained(sv[1]);
+
+  struct iovec bad_trl_iov = {(void*)1, 1};
+  struct sf_hdtr bad_trl = {.trailers = &bad_trl_iov, .trl_cnt = 1};
+  len = 1;
+  errno = 0;
+  assert(sendfile(file, sv[0], 0, &len, &bad_trl, 0) == -1 && errno == EFAULT && len == 1);
+  receive(sv[1], got, 1);
+  assert(got[0] == data[0]);
   drained(sv[1]);
 
   assert(close(writer) == 0 && close(dir) == 0 && close(lone) == 0);

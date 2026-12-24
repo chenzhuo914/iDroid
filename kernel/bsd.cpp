@@ -3074,11 +3074,23 @@ static int sendfile_push(SendFile& f, iovec* iov, int count) {
   }
 }
 
+// Copy and validate a guest iovec array into host storage before passing it to host I/O.
+// Returns 0 on success, or a Darwin errno (EINVAL_ / EFAULT_).
+static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count) {
+  if (count <= 0 || count > max_count) return d::EINVAL_;
+  if (!copy_in(out, addr, static_cast<size_t>(count) * sizeof(iovec))) return d::EFAULT_;
+  for (int i = 0; i < count; ++i) {
+    uint64_t base = reinterpret_cast<uint64_t>(out[i].iov_base);
+    if (out[i].iov_len && !vm::range_in_guest(base, out[i].iov_len)) return d::EFAULT_;
+  }
+  return 0;
+}
+
 // sendfile(2)'s headers or trailers. As XNU's writev, no vectors is an error.
 static int sendfile_vectors(SendFile& f, uint64_t addr, int count) {
   if (count <= 0 || count > 1024) return d::EINVAL_;
   std::vector<iovec> iov(count);
-  if (!copy_in(iov.data(), addr, iov.size() * sizeof(iovec))) return d::EFAULT_;
+  if (int e = copy_guest_iovecs(addr, count, iov.data(), 1024)) return e;
   return sendfile_push(f, iov.data(), count);
 }
 
@@ -3178,18 +3190,6 @@ static bool takes_fd(int n) {
       return true;
     default: return false;
   }
-}
-
-// Copy and validate a guest iovec array into host storage before passing it to host I/O.
-// Returns 0 on success, or a Darwin errno (EINVAL_ / EFAULT_).
-static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count) {
-  if (count <= 0 || count > max_count) return d::EINVAL_;
-  if (!copy_in(out, addr, static_cast<size_t>(count) * sizeof(iovec))) return d::EFAULT_;
-  for (int i = 0; i < count; ++i) {
-    uint64_t base = reinterpret_cast<uint64_t>(out[i].iov_base);
-    if (out[i].iov_len && !vm::range_in_guest(base, out[i].iov_len)) return d::EFAULT_;
-  }
-  return 0;
 }
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
