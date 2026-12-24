@@ -307,6 +307,30 @@ public final class BundleAssetsTest {
             check(Files.isRegularFile(symPlist, LinkOption.NOFOLLOW_LINKS));
             check(!perms(sharedTarget.toFile()).contains(PosixFilePermission.OTHERS_READ));
 
+            // Nested symlink escape: parent resolves outside the bundle while its leaf symlink
+            // resolves back inside with matching content. Must skip the entry without writing into
+            // the external directory or changing the internal target's permissions, and suppress stamp.
+            File nestedSymApk = tmp.resolve("nested-sym.apk").toFile();
+            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(nestedSymApk))) {
+                addEntry(zos, "assets/nsym/ext/Info.plist", plist);
+                addEntry(zos, "assets/nsym/ok.txt", plist);
+            }
+            Path outsideDir = Files.createDirectory(tmp.resolve("outside-parent-dir"));
+            Path nestedBundle = Files.createDirectory(tmp.resolve("nested-parent-escape"));
+            Path insideTarget = nestedBundle.resolve("inside.plist");
+            Files.write(insideTarget, plist);
+            chmod(insideTarget.toFile(), file0600);
+            Path outsideLeafLink = Files.createSymbolicLink(outsideDir.resolve("Info.plist"), insideTarget);
+            Files.createSymbolicLink(nestedBundle.resolve("ext"), outsideDir);
+            File nestedSymStamp = BundleAssets.stampFile(stampDir, "assets/nsym/", nestedBundle.toFile());
+            check(BundleAssets.install(nestedSymApk, "assets/nsym/", nestedBundle.toFile(), false,
+                    BundleAssetsTest::setPosix, nestedSymStamp) == 1);
+            check(Files.isRegularFile(nestedBundle.resolve("ok.txt"), LinkOption.NOFOLLOW_LINKS));
+            check(Files.isSymbolicLink(outsideLeafLink));
+            check(outsideDir.toFile().list().length == 1);
+            check(!perms(insideTarget.toFile()).contains(PosixFilePermission.OTHERS_READ));
+            check(!nestedSymStamp.exists());
+
             // 14. NUL bytes in ZIP entry names are skipped without throwing InvalidPathException,
             //     and NUL bytes in a stamp manifest fall back cleanly to full unpack.
             File nulApk = tmp.resolve("nul-entry.apk").toFile();

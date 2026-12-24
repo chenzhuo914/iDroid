@@ -95,7 +95,7 @@ final class BundleAssets {
         String rootPrefix = root.getPath() + File.separator;
         String headerPrefix = stampFile != null ? stampHeaderPrefix(archive, prefix, root, executableFiles) : null;
         if (stampFile != null) {
-            int fast = tryFastSkip(stampFile, headerPrefix, to, rootPrefix, chmod);
+            int fast = tryFastSkip(stampFile, headerPrefix, to, root, rootPrefix, chmod);
             if (fast > 0) return fast;
         }
         int files = 0;
@@ -113,6 +113,10 @@ final class BundleAssets {
                 }
                 File f = new File(to, rel);
                 File parent = f.getParentFile();
+                if (!isParentInsideRoot(parent, root, rootPrefix)) {
+                    canStamp = false;
+                    continue;
+                }
                 boolean replaceDangling = false;
                 try {
                     if (!RealPath.canonical(f).startsWith(rootPrefix)) {
@@ -123,9 +127,9 @@ final class BundleAssets {
                     canStamp = false;
                     continue;
                 } catch (NoSuchFileException unresolved) {
-                    // A dangling leaf can be replaced by rename without opening its target.
-                    // An unresolved ancestor cannot be used as an installation directory.
-                    if (!isReplaceableDanglingLeaf(f, parent, root)) {
+                    // A dangling leaf under a verified in-root parent can be replaced by rename
+                    // without opening its target.
+                    if (!Files.isSymbolicLink(f.toPath())) {
                         canStamp = false;
                         continue;
                     }
@@ -182,11 +186,12 @@ final class BundleAssets {
         return files;
     }
 
-    private static boolean isReplaceableDanglingLeaf(File file, File parent, File root) throws IOException {
-        if (!Files.isSymbolicLink(file.toPath())) return false;
+    private static boolean isParentInsideRoot(File parent, File root, String rootPrefix) throws IOException {
+        if (parent == null) return false;
         try {
-            return parent.toPath().toRealPath().startsWith(root.toPath());
-        } catch (NoSuchFileException e) {
+            String canonicalParent = RealPath.canonical(parent);
+            return canonicalParent.equals(root.getPath()) || canonicalParent.startsWith(rootPrefix);
+        } catch (InvalidPathException | NoSuchFileException e) {
             return false;
         }
     }
@@ -198,8 +203,8 @@ final class BundleAssets {
                 + (executableFiles ? 1 : 0) + "\t";
     }
 
-    private static int tryFastSkip(File stampFile, String expectedHeaderPrefix, File to, String rootPrefix,
-                                   ModeSetter chmod) throws IOException {
+    private static int tryFastSkip(File stampFile, String expectedHeaderPrefix, File to, File root,
+                                   String rootPrefix, ModeSetter chmod) throws IOException {
         if (!stampFile.isFile()) return 0;
         List<String> lines;
         try {
@@ -242,6 +247,7 @@ final class BundleAssets {
             String rel = line.substring(t3 + 1);
             if (rel.indexOf('\0') >= 0) return 0;
             File f = new File(to, rel);
+            if (!isParentInsideRoot(f.getParentFile(), root, rootPrefix)) return 0;
             try {
                 Path p = f.toPath();
                 if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
