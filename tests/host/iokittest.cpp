@@ -2356,10 +2356,30 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val hidSystem = Val::dictOf({
+      {"name", Val("IOHIDSystem")},
+      {"class", Val("IOHIDSystem")},
+      {"chain", Val::arrOf({Val("IOHIDSystem"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(23)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({
+          {"IOClass", Val("IOHIDSystem")},
+          {"IOUserClientClass", Val("IOHIDParamUserClient")},
+          {"HIDClickTime", Val(uint64_t{500000000})},
+          {"HIDParameters", Val::dictOf({
+              {"HIDClickTime", Val(uint64_t{500000000})},
+              {"HIDPointerAcceleration", Val(uint64_t{0x10000})},
+              {"HIDScrollAcceleration", Val(uint64_t{0x10000})},
+              {"HIDTrackpadAcceleration", Val(uint64_t{0x10000})},
+          })},
+      })},
+      {"children", Val::arrOf({})},
+  });
   // Where the credential manager's service is published.
   Val resources = Val::dictOf({
       {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
       {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
+      {"children", Val::arrOf({hidSystem})},
   });
   Val scaler = Val::dictOf({
       {"name", Val("AppleM2ScalerCSCDriver")}, {"class", Val("AppleM2ScalerCSCDriver")},
@@ -4185,6 +4205,119 @@ auto test_compass_motion = []() {
       }
 
       munmap(buf, 2 * pg);
+    }
+  }
+
+  // IOHIDSystem / Apple Internal Trackpad acceleration parameter persistence (MIG 2821 & 2828).
+  {
+    std::string match_hidsys;
+    putCStr(match_hidsys, "<dict><key>IOProviderClass</key><string>IOHIDSystem</string></dict>");
+    const uint64_t hidsys_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_hidsys);
+    expect("IOHIDSystem found", hidsys_obj != ~0ull, 1);
+    std::string match_ptr;
+    putCStr(match_ptr, "<dict><key>IONameMatch</key><string>pointer</string></dict>");
+    const uint64_t ptr_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_ptr);
+    expect("pointer service found", ptr_obj != ~0ull, 1);
+
+    if (hidsys_obj != ~0ull && ptr_obj != ~0ull) {
+      auto opened = hid_request(2862, mig::Kobj::kIoObject, hidsys_obj, 1 /*kIOHIDParamConnectType*/);
+      expect("IOHIDSystem IOServiceOpen succeeds", opened.ret == 0 && opened.ports.size() == 1 ? 1 : 0, 1);
+      uint64_t hidsys_conn = ~0ull;
+      if (!opened.ret && opened.ports.size() == 1)
+        (void)ipc::kobject_of(opened.ports[0], &hidsys_conn);
+
+      auto set_props = [&](uint32_t mig_id, mig::Kobj kind, uint64_t obj, const std::string& blob) {
+        const uint64_t saved_hi = vm::g_guest_hi;
+        vm::g_guest_hi = UINT64_MAX;
+        uint8_t body[20] = {};
+        const uint32_t count = 1;
+        const uint64_t addr = reinterpret_cast<uint64_t>(blob.data());
+        const uint32_t sz = static_cast<uint32_t>(blob.size());
+        memcpy(body, &count, 4);
+        memcpy(body + 4, &addr, 8);
+        body[4 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+        memcpy(body + 4 + 12, &sz, 4);
+        mig::Request rq{};
+        rq.id = mig_id;
+        rq.kobj_data = obj;
+        rq.bits = 0x80000000u;
+        rq.size = 24 + sizeof body;
+        rq.body = body;
+        mig::ReplySpec out;
+        int32_t rc = iokit::serve(kind, rq, out) ? out.ret : 0x7fffffff;
+        vm::g_guest_hi = saved_hi;
+        return rc;
+      };
+
+      auto get_xml_prop = [&](uint64_t obj, const char* name) {
+        std::string req, ool;
+        putCStr(req, name);
+        (void)ask(2805, static_cast<uint32_t>(obj), req, nullptr, mig::Kobj::kIoObject, nullptr, &ool);
+        return ool;
+      };
+
+      // 1. IOHIDSetParameter / IOHIDSetAccelerationWithKey sends a 4-byte LE int32 OSData
+      //    via io_connect_set_properties (2821) on IOHIDSystem (0x30000 = 3.0x).
+      const char fixed3[4] = {0x00, 0x00, 0x03, 0x00};  // 0x00030000 LE
+      Val data_req = Val::dictOf({
+          {"HIDTrackpadAcceleration", Val::data(std::string(fixed3, sizeof fixed3))},
+      });
+      std::string bin_req("\xd3\x00\x00\x00", 4);
+      encode(data_req, true, bin_req);
+      expect("IOHIDSystem 2821 OSData HIDTrackpadAcceleration",
+             set_props(2821, mig::Kobj::kIoConnect, hidsys_conn, bin_req), 0);
+
+      std::string params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters reflects updated HIDTrackpadAcceleration",
+             params_xml.find("<key>HIDTrackpadAcceleration</key><integer size=\"64\">0x30000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters preserves existing HIDClickTime",
+             params_xml.find("<key>HIDClickTime</key>") != std::string::npos, 1);
+      std::string ptr_accel_xml = get_xml_prop(ptr_obj, "HIDTrackpadAcceleration");
+      expect("pointer service reflects updated HIDTrackpadAcceleration",
+             ptr_accel_xml.find("0x30000") != std::string::npos, 1);
+
+      // 2. Nested HIDParameters dict with float <real> and 32-bit negative OSNumber (-1.0 = -65536).
+      const std::string xml_nested =
+          "<dict><key>HIDParameters</key><dict>"
+          "<key>HIDPointerAcceleration</key><real>2.5</real>"
+          "<key>HIDTrackpadScrollAcceleration</key><integer>0x18000</integer>"
+          "</dict></dict>";
+      expect("IOHIDSystem 2828 nested HIDParameters",
+             set_props(2828, mig::Kobj::kIoObject, hidsys_obj, xml_nested), 0);
+      Val neg32 = Val(uint64_t{0xffff0000u});  // -65536 in 32-bit 16.16 fixed point
+      neg32.bits = 32;
+      Val neg_req = Val::dictOf({{"HIDMouseAcceleration", neg32}});
+      std::string bin_neg("\xd3\x00\x00\x00", 4);
+      encode(neg_req, true, bin_neg);
+      expect("IOHIDSystem 2821 signed 32-bit OSNumber HIDMouseAcceleration",
+             set_props(2821, mig::Kobj::kIoConnect, hidsys_conn, bin_neg), 0);
+      params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters reflects float HIDPointerAcceleration (2.5 -> 0x28000)",
+             params_xml.find("<key>HIDPointerAcceleration</key><integer size=\"64\">0x28000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters reflects HIDTrackpadScrollAcceleration (0x18000)",
+             params_xml.find("<key>HIDTrackpadScrollAcceleration</key><integer size=\"64\">0x18000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters sign-extends negative 32-bit HIDMouseAcceleration",
+             params_xml.find("<key>HIDMouseAcceleration</key><integer size=\"64\">0xffffffffffff0000</integer>") !=
+                 std::string::npos,
+             1);
+
+      // 3. Setting HIDTrackpadAcceleration directly on the pointer IOHIDEventService (2828)
+      //    also updates shared state visible via IOHIDSystem.
+      const std::string xml_ptr =
+          "<dict><key>HIDTrackpadAcceleration</key><integer>0x20000</integer></dict>";
+      expect("pointer service 2828 HIDTrackpadAcceleration",
+             set_props(2828, mig::Kobj::kIoObject, ptr_obj, xml_ptr), 0);
+      params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters sees update written via pointer service",
+             params_xml.find("<key>HIDTrackpadAcceleration</key><integer size=\"64\">0x20000</integer>") !=
+                 std::string::npos,
+             1);
     }
   }
 

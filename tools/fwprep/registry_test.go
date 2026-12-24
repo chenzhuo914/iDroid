@@ -596,6 +596,27 @@ func TestMacTouchRegistry(t *testing.T) {
 			t.Errorf("touchscreen %s = %v, want %v", want.k, got, want.v)
 		}
 	}
+	for _, want := range (vDict{
+		{"Built-In", vBool(true)},
+		{"PrimaryUsagePage", vNum(0x01)},
+		{"PrimaryUsage", vNum(0x02)},
+		{"SupportedHIDEventMask", vNum(1<<17 | 1<<6)},
+		{"HIDPointerButtonCount", vU32(5)},
+		{"HIDPointerAccelerationType", vStr("HIDTrackpadAcceleration")},
+		{"HIDScrollAccelerationType", vStr("HIDTrackpadScrollAcceleration")},
+		{"HIDPointerResolution", vU32(400 << 16)},
+		{"HIDScrollResolution", vU32(9 << 16)},
+	}) {
+		if got, _ := pointer.props.get(want.k); got != want.v {
+			t.Errorf("pointer %s = %v, want %v", want.k, got, want.v)
+		}
+	}
+	if _, idx := pointer.props.get("RelativePointer"); idx < 0 {
+		t.Error("pointer is missing RelativePointer elements")
+	}
+	if _, idx := pointer.props.get("Scroll"); idx < 0 {
+		t.Error("pointer is missing Scroll elements")
+	}
 }
 
 func tinyMacTree() []byte {
