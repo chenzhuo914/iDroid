@@ -276,6 +276,84 @@ public final class SileoBootstrapTest {
             check(Arrays.equals(Files.readAllBytes(nulRoot.resolve("good")), new byte[]{5}),
                     "entry after NUL path extracted");
 
+            // Rejected hard links (traversal, symlink outside root, NUL linkpath) and NUL symlinks
+            // must preserve existing destinations, avoid creating parent dirs, and keep unpacking.
+            Path badLinkRoot = Files.createDirectory(tmp.resolve("bad-link-root"));
+            Path outsideTarget = Files.write(tmp.resolve("outside-hardlink.txt"),
+                    "secret".getBytes(StandardCharsets.UTF_8));
+            Files.createSymbolicLink(badLinkRoot.resolve("ext-sym"), outsideTarget);
+            Path keepTrav = Files.write(badLinkRoot.resolve("keep-trav"), new byte[]{11});
+            Path keepExt = Files.write(badLinkRoot.resolve("keep-ext"), new byte[]{12});
+            Path keepNulHard = Files.write(badLinkRoot.resolve("keep-nul-hard"), new byte[]{13});
+            Path keepNulSym = Files.write(badLinkRoot.resolve("keep-nul-sym"), new byte[]{14});
+            ByteArrayOutputStream badLinkTar = new ByteArrayOutputStream();
+            writeTarEntry(badLinkTar, "keep-trav", 0644, (byte) '1', "../outside-hardlink.txt", null);
+            writeTarEntry(badLinkTar, "keep-ext", 0644, (byte) '1', "ext-sym", null);
+            writeTarEntry(badLinkTar, "ghost-dir/nope", 0644, (byte) '1', "ext-sym", null);
+            writeTarEntry(badLinkTar, "Pax", 0644, (byte) 'x', null, pax("linkpath=bad\0target"));
+            writeTarEntry(badLinkTar, "keep-nul-hard", 0644, (byte) '1', "x", null);
+            writeTarEntry(badLinkTar, "Pax", 0644, (byte) 'x', null, pax("linkpath=bad\0sym"));
+            writeTarEntry(badLinkTar, "keep-nul-sym", 0777, (byte) '2', "x", null);
+            writeTarEntry(badLinkTar, "after-bad-links", 0644, (byte) '0', null, new byte[]{15});
+            badLinkTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(badLinkTar.toByteArray()),
+                    badLinkRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(Arrays.equals(Files.readAllBytes(keepTrav), new byte[]{11}),
+                    "traversal hard link preserves existing destination");
+            check(Arrays.equals(Files.readAllBytes(keepExt), new byte[]{12}),
+                    "outside-symlink hard link preserves existing destination");
+            check(!Files.exists(badLinkRoot.resolve("ghost-dir"), LinkOption.NOFOLLOW_LINKS),
+                    "rejected hard link does not create parent directory");
+            check(Arrays.equals(Files.readAllBytes(keepNulHard), new byte[]{13}),
+                    "NUL hard linkpath preserves existing destination");
+            check(Arrays.equals(Files.readAllBytes(keepNulSym), new byte[]{14}),
+                    "NUL symlink target preserves existing destination");
+            check(Arrays.equals(Files.readAllBytes(badLinkRoot.resolve("after-bad-links")), new byte[]{15}),
+                    "entry after rejected links extracted");
+
+            // GNU base-256 12-byte sizes: reject 64-bit overflow, high-bit negatives whose lower
+            // 8 bytes look positive, and sizes whose 512-byte padding overflows long; accept valid ones.
+            byte[][] badBase256 = {
+                // 2^64 (previously truncated to 0)
+                {(byte) 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+                // negative base-256 with positive low 8 bytes (previously truncated to 5)
+                {(byte) 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5},
+                // Long.MAX_VALUE (512-byte padding overflows long)
+                {(byte) 0x80, 0, 0, 0, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff,
+                 (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff},
+            };
+            for (int idx = 0; idx < badBase256.length; idx++) {
+                byte[] bHdr = new byte[512];
+                System.arraycopy("big".getBytes(StandardCharsets.UTF_8), 0, bHdr, 0, 3);
+                System.arraycopy(badBase256[idx], 0, bHdr, 124, 12);
+                bHdr[156] = '0';
+                ByteArrayOutputStream bTar = new ByteArrayOutputStream();
+                bTar.write(bHdr);
+                bTar.write(new byte[1024]);
+                try {
+                    SileoBootstrap.extractTar(new ByteArrayInputStream(bTar.toByteArray()),
+                            Files.createDirectory(tmp.resolve("b256-bad-" + idx)).toFile(),
+                            SileoBootstrap::setPosixMode);
+                    throw new AssertionError("invalid base-256 size accepted: case " + idx);
+                } catch (IOException expected) { }
+            }
+            Path validB256Root = Files.createDirectory(tmp.resolve("b256-ok"));
+            byte[] okHdr = new byte[512];
+            System.arraycopy("ok".getBytes(StandardCharsets.UTF_8), 0, okHdr, 0, 2);
+            okHdr[124] = (byte) 0x80;
+            okHdr[135] = 4;
+            okHdr[156] = '0';
+            ByteArrayOutputStream okB256Tar = new ByteArrayOutputStream();
+            okB256Tar.write(okHdr);
+            byte[] payloadBlock = new byte[512];
+            System.arraycopy("test".getBytes(StandardCharsets.UTF_8), 0, payloadBlock, 0, 4);
+            okB256Tar.write(payloadBlock);
+            okB256Tar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(okB256Tar.toByteArray()),
+                    validB256Root.toFile(), SileoBootstrap::setPosixMode);
+            check("test".equals(new String(Files.readAllBytes(validB256Root.resolve("ok")),
+                    StandardCharsets.UTF_8)), "valid GNU base-256 size extracted");
+
             File root = tmp.resolve("root").toFile();
             SileoBootstrap.Archive apk1 = archive(buildSampleTar("v1"));
             SileoBootstrap.Archive apk2 = archive(buildSampleTar("v2-upgraded"));
