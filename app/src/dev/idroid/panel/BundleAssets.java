@@ -10,7 +10,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
@@ -104,6 +107,10 @@ final class BundleAssets {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
                 String rel = e.getName().substring(prefix.length());
+                if (rel.indexOf('\0') >= 0) {
+                    canStamp = false;
+                    continue;
+                }
                 File f = new File(to, rel);
                 File parent = f.getParentFile();
                 boolean replaceDangling = false;
@@ -112,6 +119,9 @@ final class BundleAssets {
                         canStamp = false;
                         continue;
                     }
+                } catch (InvalidPathException badPath) {
+                    canStamp = false;
+                    continue;
                 } catch (NoSuchFileException unresolved) {
                     // A dangling leaf can be replaced by rename without opening its target.
                     // An unresolved ancestor cannot be used as an installation directory.
@@ -130,7 +140,8 @@ final class BundleAssets {
                     bytes = readAll(in, e.getSize());
                 }
                 int mode = (executableFiles || isMachO(bytes)) ? 0755 : 0644;
-                if (!replaceDangling && f.exists() && f.length() == bytes.length
+                if (!replaceDangling && Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)
+                        && f.length() == bytes.length
                         && Arrays.equals(bytes, readAll(f, bytes.length))) {
                     chmod.chmod(f, mode);
                 } else {
@@ -229,8 +240,15 @@ final class BundleAssets {
                 return 0;
             }
             String rel = line.substring(t3 + 1);
+            if (rel.indexOf('\0') >= 0) return 0;
             File f = new File(to, rel);
-            if (!f.isFile() || !RealPath.canonical(f).startsWith(rootPrefix)) return 0;
+            try {
+                Path p = f.toPath();
+                if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
+                        || !RealPath.canonical(f).startsWith(rootPrefix)) return 0;
+            } catch (InvalidPathException | NoSuchFileException e) {
+                return 0;
+            }
             if (f.length() != len || f.lastModified() != mtime) return 0;
             entries.add(new StampedEntry(f, mode));
         }

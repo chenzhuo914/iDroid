@@ -6,8 +6,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.Set;
@@ -270,6 +272,73 @@ public final class BundleAssetsTest {
             check(java.util.Arrays.equals(payload, Files.readAllBytes(data)));
             check(java.util.Arrays.equals(plist, Files.readAllBytes(sibling)));
             check(blocks.list().length == 3);
+
+            // 13. An in-root symlink with matching bytes/mtime must be replaced with a regular file
+            //     rather than preserved or having its target chmod'd (both cold install and fast-skip).
+            File symlinkApk = tmp.resolve("symlink-test.apk").toFile();
+            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(symlinkApk))) {
+                addEntry(zos, "assets/sym/Info.plist", plist);
+            }
+            Path symBundle = Files.createDirectory(tmp.resolve("in-root-symlink"));
+            File symStamp = BundleAssets.stampFile(stampDir, "assets/sym/", symBundle.toFile());
+            check(BundleAssets.install(symlinkApk, "assets/sym/", symBundle.toFile(), false,
+                    BundleAssetsTest::setPosix, symStamp) == 1);
+            Path symPlist = symBundle.resolve("Info.plist");
+            long origMtime = symPlist.toFile().lastModified();
+            Path sharedTarget = symBundle.resolve("shared.plist");
+            Files.write(sharedTarget, plist);
+            check(sharedTarget.toFile().setLastModified(origMtime));
+            chmod(sharedTarget.toFile(), file0600);
+            Files.delete(symPlist);
+            Files.createSymbolicLink(symPlist, sharedTarget.getFileName());
+            // Fast-skip path must reject the symlink and fall back to replacing it.
+            check(BundleAssets.install(symlinkApk, "assets/sym/", symBundle.toFile(), false,
+                    BundleAssetsTest::setPosix, symStamp) == 1);
+            check(!Files.isSymbolicLink(symPlist));
+            check(Files.isRegularFile(symPlist, LinkOption.NOFOLLOW_LINKS));
+            check(perms(symPlist.toFile()).contains(PosixFilePermission.OTHERS_READ));
+            check(!perms(sharedTarget.toFile()).contains(PosixFilePermission.OTHERS_READ));
+            // Cold install path (no stamp) must also replace an identical-content in-root symlink.
+            Files.delete(symPlist);
+            Files.createSymbolicLink(symPlist, sharedTarget.getFileName());
+            check(BundleAssets.install(symlinkApk, "assets/sym/", symBundle.toFile(), false,
+                    BundleAssetsTest::setPosix, null) == 1);
+            check(!Files.isSymbolicLink(symPlist));
+            check(Files.isRegularFile(symPlist, LinkOption.NOFOLLOW_LINKS));
+            check(!perms(sharedTarget.toFile()).contains(PosixFilePermission.OTHERS_READ));
+
+            // 14. NUL bytes in ZIP entry names are skipped without throwing InvalidPathException,
+            //     and NUL bytes in a stamp manifest fall back cleanly to full unpack.
+            File nulApk = tmp.resolve("nul-entry.apk").toFile();
+            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(nulApk))) {
+                addEntry(zos, "assets/nul/bad\0name", plist);
+                addEntry(zos, "assets/nul/good.txt", plist);
+            }
+            Path nulBundle = tmp.resolve("nul-bundle");
+            File nulStamp = BundleAssets.stampFile(stampDir, "assets/nul/", nulBundle.toFile());
+            check(BundleAssets.install(nulApk, "assets/nul/", nulBundle.toFile(), false,
+                    BundleAssetsTest::setPosix, nulStamp) == 1);
+            check(Files.isRegularFile(nulBundle.resolve("good.txt"), LinkOption.NOFOLLOW_LINKS));
+            check(!nulStamp.exists());
+
+            // Crafted valid-checksum stamp containing a NUL byte in rel falls back to unpack.
+            java.util.List<String> symLines = Files.readAllLines(symStamp.toPath(), StandardCharsets.UTF_8);
+            check(symLines.size() == 3);
+            String nulBody = symLines.get(0) + "\n644\t" + plist.length + "\t" + origMtime
+                    + "\tbad\0rel\n";
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(nulBody.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >>> 4) & 0xf, 16));
+                hex.append(Character.forDigit(b & 0xf, 16));
+            }
+            Files.write(symStamp.toPath(), (nulBody + "sha256\t" + hex + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            Files.delete(symPlist);
+            check(BundleAssets.install(symlinkApk, "assets/sym/", symBundle.toFile(), false,
+                    BundleAssetsTest::setPosix, symStamp) == 1);
+            check(Files.isRegularFile(symPlist, LinkOption.NOFOLLOW_LINKS));
 
             System.out.println("BundleAssetsTest passed: fresh, upgrade 0700/0600 repair, macOS layout, clip exec, traversal, stamp fast-skip");
         } finally {
