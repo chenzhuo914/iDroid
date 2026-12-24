@@ -1104,6 +1104,36 @@ void test_bad_guest_pointers() {
   check(call_get(103, bad, 0x100) == darwin::EFAULT_, "CURRENT_NETWORK bad req_data returns EFAULT");
   check(call_get(103, ro, 0x100) == darwin::EFAULT_, "CURRENT_NETWORK ro req_data returns EFAULT");
 
+  // SUPPORTED_CHANNELS (27) and SUPPORTED_CHANNELS_EXT (254) must reject huge/unmapped buffers
+  // without allocating req_len bytes on the host heap, while still zero-padding valid oversized
+  // guest buffers.
+  for (uint32_t type : {27u, 254u}) {
+    check(call_get(type, bad, 0xffffffffu) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS huge req_len on bad page returns EFAULT");
+    check(call_get(type, g_guest_mem + 256, 0xffffffffu) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS huge req_len on guest page returns EFAULT");
+    check(call_get(type, g_guest_mem + 256, 0x80000000u) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS 2GiB req_len returns EFAULT");
+    check(call_get(type, bad, 512) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS bad req_data returns EFAULT");
+    check(call_get(type, ro, 512) == darwin::EFAULT_,
+          "SUPPORTED_CHANNELS ro req_data returns EFAULT");
+
+    uint8_t chan_buf[1024];
+    memset(chan_buf, 0xaa, sizeof chan_buf);
+    trap::Sys ok_res = a80211_get(type, chan_buf, sizeof chan_buf);
+    uint32_t ver = 0, count = 0;
+    memcpy(&ver, chan_buf + 0, 4);
+    memcpy(&count, chan_buf + 4, 4);
+    size_t payload_end = 8 + static_cast<size_t>(count) * sizeof(A80211Channel);
+    bool tail_zero = payload_end < sizeof chan_buf;
+    for (size_t i = payload_end; tail_zero && i < sizeof chan_buf; ++i) {
+      if (chan_buf[i] != 0) tail_zero = false;
+    }
+    check(!ok_res.err && ver == 1 && count > 0 && tail_zero,
+          "SUPPORTED_CHANNELS fills channel list and zero-pads trailing bytes");
+  }
+
   // SCAN_REQ (10) with unreadable req_data returns EFAULT.
   check(a80211_set_at(10, reinterpret_cast<uint64_t>(bad), 0x80).err == darwin::EFAULT_,
         "SCAN_REQ bad req_data returns EFAULT");
@@ -1121,6 +1151,75 @@ void test_bad_guest_pointers() {
   check(mprotect(ro, page, PROT_READ | PROT_WRITE) == 0, "restore ro page");
 }
 
+void test_kev_filter_and_concurrency() {
+  wifi::Report rep = make_report("KevRaceNet", 2, 5180, 0x0a000002u);
+  wifi::report(rep);
+
+  auto set_filter = [](int fd, uint32_t vendor, uint32_t cls, uint32_t sub, size_t off) {
+    auto* f = reinterpret_cast<KevFilter*>(g_guest_mem + off);
+    *f = KevFilter{vendor, cls, sub};
+    trap::Sys res{};
+    return wifi::set_kev_filter(fd, reinterpret_cast<uint64_t>(f), &res) && !res.err;
+  };
+
+  // Non-matching vendor or subclass must not receive an initial 802.11 LINK_CHANGED.
+  {
+    int fd_bad_vendor = wifi::open_kev_socket();
+    int fd_bad_sub = wifi::open_kev_socket();
+    int fd_wild = wifi::open_kev_socket();
+    check(fd_bad_vendor >= 0 && fd_bad_sub >= 0 && fd_wild >= 0, "open_kev_socket for filter checks");
+    check(set_filter(fd_bad_vendor, 2, 6, 1, 256), "set non-matching vendor filter");
+    check(set_filter(fd_bad_sub, 1, 6, 99, 288), "set non-matching subclass filter");
+    check(set_filter(fd_wild, 0, 6, 0, 320), "set wildcard vendor/subclass 802.11 filter");
+    KevMsg msg{};
+    check(!recv_kev(fd_bad_vendor, &msg, 30), "non-matching vendor gets no initial LINK_CHANGED");
+    check(!recv_kev(fd_bad_sub, &msg, 30), "non-matching subclass gets no initial LINK_CHANGED");
+    check(recv_kev(fd_wild, &msg, 200) && msg.event_code == 4,
+          "wildcard vendor/subclass 802.11 filter gets initial LINK_CHANGED");
+    for (int fd : {fd_bad_vendor, fd_bad_sub, fd_wild}) {
+      wifi::on_fd_closed(fd);
+      close(fd);
+    }
+  }
+
+  // Stress concurrent set_kev_filter, on_fd_closed, and wifi::report (deliver_event_to_local_sockets)
+  // to catch races on g_kev_id_counter and write_fd lifetime.
+  auto* filter_mem = reinterpret_cast<KevFilter*>(g_guest_mem + 512);
+  *filter_mem = KevFilter{1, 6, 1};
+  const uint64_t filter_addr = reinterpret_cast<uint64_t>(filter_mem);
+
+  std::atomic<bool> stop{false};
+  std::thread reporter([&] {
+    int i = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      wifi::Report r = make_report("KevRaceNet", 2, 5180, 0x0a000002u);
+      r.rssi = (i++ & 1) ? -48 : -62;
+      wifi::report(r);
+      std::this_thread::yield();
+    }
+  });
+
+  for (int iter = 0; iter < 200; ++iter) {
+    int fd = wifi::open_kev_socket();
+    check(fd >= 0, "open_kev_socket in concurrency stress");
+    if (fd < 0) break;
+    std::atomic<bool> go{false};
+    std::thread closer([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      wifi::on_fd_closed(fd);
+    });
+    go.store(true, std::memory_order_release);
+    trap::Sys res{};
+    check(wifi::set_kev_filter(fd, filter_addr, &res) && !res.err,
+          "set_kev_filter during concurrent close");
+    closer.join();
+    close(fd);
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  reporter.join();
+}
+
 }  // namespace
 
 int main() {
@@ -1134,6 +1233,7 @@ int main() {
   test_scans_and_commands();
   test_carplay();
   test_bad_guest_pointers();
+  test_kev_filter_and_concurrency();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

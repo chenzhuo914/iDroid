@@ -217,7 +217,7 @@ struct ScopedSocket {
 };
 std::vector<ScopedSocket> g_scoped;
 bool g_scoped_watching = false;
-uint32_t g_kev_id_counter = 1;
+std::atomic<uint32_t> g_kev_id_counter{1};
 
 uint32_t freq_to_channel(uint32_t freq) {
   if (freq == 2484) return 14;
@@ -385,7 +385,7 @@ void deliver_event_to_local_sockets(const SharedEvent& ev) {
   hdr.vendor_code = kKevVendorApple;
   hdr.kev_class = ev.kev_class;
   hdr.kev_subclass = ev.kev_subclass;
-  hdr.id = g_kev_id_counter++;
+  hdr.id = g_kev_id_counter.fetch_add(1, std::memory_order_relaxed);
   hdr.event_code = ev.event_code;
   memcpy(pkt, &hdr, sizeof hdr);
   if (ev.data_len) memcpy(pkt + sizeof hdr, ev.data, ev.data_len);
@@ -725,16 +725,16 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     case 27:    // SUPPORTED_CHANNELS
     case 254: { // SUPPORTED_CHANNELS_EXT
-      std::vector<uint8_t> buf(std::max<size_t>(req.req_len, 8 + kNumSupportedFreqs * sizeof(A80211Channel)), 0);
+      uint8_t buf[8 + kNumSupportedFreqs * sizeof(A80211Channel)] = {};
       uint32_t ver = 1;
       uint32_t count = static_cast<uint32_t>(kNumSupportedFreqs);
-      memcpy(buf.data() + 0, &ver, 4);
-      memcpy(buf.data() + 4, &count, 4);
+      memcpy(buf + 0, &ver, 4);
+      memcpy(buf + 4, &count, 4);
       for (size_t i = 0; i < kNumSupportedFreqs; ++i) {
         A80211Channel ch = make_channel(kSupportedFreqs[i]);
-        memcpy(buf.data() + 8 + i * sizeof(A80211Channel), &ch, sizeof ch);
+        memcpy(buf + 8 + i * sizeof(A80211Channel), &ch, sizeof ch);
       }
-      if (!give_guest(req, buf.data(), buf.size())) return Sys::fail(d::EFAULT_);
+      if (!give_guest(req, buf, sizeof buf)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 1: {  // SSID
@@ -1384,7 +1384,11 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
         s.kev_class = req[1];
         s.kev_subclass = req[2];
         s.filtered = true;
-        if (s.kev_class == kKevClassIeee80211) notify_fd = s.write_fd;
+        if ((s.vendor == 0 || s.vendor == kKevVendorApple) &&
+            s.kev_class == kKevClassIeee80211 &&
+            (s.kev_subclass == 0 || s.kev_subclass == kKevSubclass80211)) {
+          notify_fd = s.write_fd;
+        }
         break;
       }
     }
@@ -1406,12 +1410,21 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
       hdr.vendor_code = kKevVendorApple;
       hdr.kev_class = kKevClassIeee80211;
       hdr.kev_subclass = kKevSubclass80211;
-      hdr.id = g_kev_id_counter++;
+      hdr.id = g_kev_id_counter.fetch_add(1, std::memory_order_relaxed);
       hdr.event_code = kEvtLinkChanged;
       memcpy(pkt, &hdr, sizeof hdr);
       memcpy(pkt + sizeof hdr, "en0", 4);
       memcpy(pkt + sizeof hdr + 16, &lc, sizeof lc);
-      send(notify_fd, pkt, sizeof pkt, MSG_DONTWAIT | MSG_NOSIGNAL);
+      std::lock_guard<std::mutex> hold(g_kev_lock);
+      for (const auto& s : g_kev_sockets) {
+        if (s.guest_fd == fd && s.write_fd == notify_fd && s.filtered &&
+            (s.vendor == 0 || s.vendor == hdr.vendor_code) &&
+            (s.kev_class == 0 || s.kev_class == hdr.kev_class) &&
+            (s.kev_subclass == 0 || s.kev_subclass == hdr.kev_subclass)) {
+          send(s.write_fd, pkt, sizeof pkt, MSG_DONTWAIT | MSG_NOSIGNAL);
+          break;
+        }
+      }
     }
   }
   *out = Sys::ok();
