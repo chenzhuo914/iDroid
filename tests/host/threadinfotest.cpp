@@ -1679,12 +1679,96 @@ int main() {
       };
 
       const char kSrcText[16] = "vm_read_ok_1234";
+      memcpy(reinterpret_cast<void*>(gbase + 128), kSrcText, sizeof kSrcText);
       int32_t ret = -1;
       uint64_t outsize = 0;
-      check(run_read_overwrite(4808, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, gbase + 256, &ret, &outsize) &&
+      check(run_read_overwrite(4808, gbase + 128, sizeof kSrcText, gbase + 256, &ret, &outsize) &&
                 ret == kKernSuccess && outsize == sizeof kSrcText &&
                 memcmp(reinterpret_cast<void*>(gbase + 256), kSrcText, sizeof kSrcText) == 0,
-            "mach_vm_read_overwrite copies bytes into guest buffer");
+            "mach_vm_read_overwrite copies guest bytes into guest buffer");
+
+      // Source addresses outside [kGuestLo, guest_hi()) must never read host/ikernel memory.
+      check(!vm::range_in_guest(reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText),
+            "host stack buffer lies outside guest range");
+      memset(reinterpret_cast<void*>(gbase + 256), 0x5a, sizeof kSrcText);
+      check(run_read_overwrite(4808, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, gbase + 256, &ret,
+                               nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/ &&
+                memcmp(reinterpret_cast<void*>(gbase + 256), "\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a",
+                       sizeof kSrcText) == 0,
+            "mach_vm_read_overwrite rejects host stack source and leaves dst untouched");
+      check(run_read_overwrite(4808, vm::kGuestLo - 8, 16, gbase + 256, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite rejects source straddling kGuestLo");
+      check(run_read_overwrite(4808, vm::guest_hi() - 8, 16, gbase + 256, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite rejects source straddling guest_hi");
+      check(run_read_overwrite(4808, UINT64_MAX - 8, 16, gbase + 256, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite rejects wrapping source range");
+      check(run_read_overwrite(4808, 0, 0, 0, &ret, &outsize) && ret == kKernSuccess && outsize == 0,
+            "zero-length mach_vm_read_overwrite succeeds with outsize 0");
+
+      auto run_vm_read = [](mig::Kobj kind, uint64_t src_addr, uint64_t sz, uint32_t body_len,
+                            uint8_t* reply_out, uint32_t cap, uint32_t* rsize_out) {
+        uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+        memcpy(body + 8, &src_addr, 8);
+        memcpy(body + 16, &sz, 8);
+        mig::Request rq{};
+        rq.size = 24 + body_len;
+        rq.remote = 0x103;
+        rq.local = 0x2003;
+        rq.id = 4804;  // MIG_mach_vm_read
+        rq.body = body;
+        if (!mig::parse(rq)) return false;
+        trap::Ctx ctx{};
+        uint64_t notifier = 0;
+        mig::serve(ctx, kind, rq, reply_out, cap, rsize_out, &notifier);
+        return true;
+      };
+      uint8_t rbuf[128] = {};
+      uint32_t rsize = 0;
+      uint32_t rbits = 0, ool_len = 0, rcnt = 0;
+      uint64_t ool_ptr = 0;
+      check(run_vm_read(mig::Kobj::kTask, gbase + 128, sizeof kSrcText, 24, rbuf, sizeof rbuf, &rsize),
+            "mach_vm_read parses valid guest request");
+      memcpy(&rbits, rbuf, 4);
+      memcpy(&ool_ptr, rbuf + 28, 8);
+      memcpy(&ool_len, rbuf + 40, 4);
+      memcpy(&rcnt, rbuf + 52, 4);
+      check((rbits & 0x80000000u) != 0 && rbuf[39] == 1 && ool_ptr != 0 &&
+                ool_len == sizeof kSrcText && rcnt == sizeof kSrcText &&
+                memcmp(reinterpret_cast<const void*>(ool_ptr), kSrcText, sizeof kSrcText) == 0,
+            "mach_vm_read returns guest bytes in OOL descriptor");
+
+      auto vm_read_err = [&](mig::Kobj kind, uint64_t src_addr, uint64_t sz, uint32_t body_len) -> int32_t {
+        uint8_t reply[128] = {};
+        uint32_t sz_out = 0;
+        if (!run_vm_read(kind, src_addr, sz, body_len, reply, sizeof reply, &sz_out)) return -1;
+        uint32_t bits = 0;
+        memcpy(&bits, reply, 4);
+        if (bits & 0x80000000u) return 0;
+        int32_t kr = -1;
+        memcpy(&kr, reply + 32, 4);
+        return kr;
+      };
+      check(vm_read_err(mig::Kobj::kTask, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, 24) ==
+                1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects host stack source");
+      check(vm_read_err(mig::Kobj::kTask, vm::kGuestLo - 8, 16, 24) == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects source straddling kGuestLo");
+      check(vm_read_err(mig::Kobj::kTask, vm::guest_hi() - 8, 16, 24) == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects source straddling guest_hi");
+      check(vm_read_err(mig::Kobj::kTask, UINT64_MAX - 8, 16, 24) == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read rejects wrapping source range");
+      check(vm_read_err(mig::Kobj::kThread, gbase + 128, sizeof kSrcText, 24) ==
+                4 /*KERN_INVALID_ARGUMENT*/,
+            "mach_vm_read rejects non-task kobject port");
+      check(vm_read_err(mig::Kobj::kTask, gbase + 128, sizeof kSrcText, 16) ==
+                4 /*KERN_INVALID_ARGUMENT*/,
+            "mach_vm_read rejects truncated payload");
+      check(vm_read_err(mig::Kobj::kTask, gbase + 128, 0, 24) == 4 /*KERN_INVALID_ARGUMENT*/,
+            "mach_vm_read rejects zero-length read");
 
       // Overlapping same-task range: dst = src + 4 must copy the original pre-write bytes cleanly.
       memcpy(reinterpret_cast<void*>(gbase + 512), "0123456789abcdef", 16);

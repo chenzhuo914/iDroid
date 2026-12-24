@@ -1874,7 +1874,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t size = arg<uint64_t>(rq, 8);
       uint64_t dst = arg<uint64_t>(rq, 16);
       int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
-      if (hp < 0 || (size > 0 && !vm::range_in_guest(dst, size))) {
+      if (hp <= 0 || (size > 0 && (!vm::range_in_guest(addr, size) || !vm::range_in_guest(dst, size)))) {
         n = r.simple(1);  // KERN_INVALID_ADDRESS
         return 0;
       }
@@ -1904,9 +1904,20 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_mach_vm_read: {
       // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
+      if (kind != Kobj::kTask || rq.data_size < 16) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
       int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
-      if (hp < 0 || !size || size > (64u << 20)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      if (hp <= 0 || !size || size > (64u << 20)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if (!vm::range_in_guest(addr, size)) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
       static thread_local std::vector<uint8_t> buf;
       buf.assign(size, 0);
       struct iovec l{buf.data(), size}, rm{reinterpret_cast<void*>(addr), size};
