@@ -227,7 +227,25 @@ void test_operate_atomicity_and_undo() {
 
   Op bad_idx[1] = {{2, 1, 0}};
   check(sv::operate(id, reinterpret_cast<uint64_t>(bad_idx), 1).err == kBadIndex,
-        "out-of-range op index returns EINVAL(27)");
+        "out-of-range op index returns EFBIG(27)");
+
+  // Out-of-range index in a later op must fail with EFBIG immediately,
+  // before blocking or failing with EAGAIN on an earlier op.
+  Op block_then_bad[2] = {{1, -1, 0}, {2, 1, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(block_then_bad), 2).err == kBadIndex,
+        "blocking op followed by out-of-range index returns EFBIG without blocking");
+  check(sv::control(id, 1, GetNcnt, 0).v0 == 0,
+        "failed out-of-range batch leaves no GETNCNT waiter");
+
+  Op nowait_then_bad[2] = {{1, -1, kNowait}, {2, 1, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(nowait_then_bad), 2).err == kBadIndex,
+        "NOWAIT op followed by out-of-range index returns EFBIG instead of EAGAIN");
+
+  Op zero_block_then_bad[2] = {{0, 0, 0}, {2, 1, 0}};
+  check(sv::operate(id, reinterpret_cast<uint64_t>(zero_block_then_bad), 2).err == kBadIndex,
+        "zero-wait op followed by out-of-range index returns EFBIG without blocking");
+  check(sv::control(id, 0, GetZcnt, 0).v0 == 0,
+        "failed zero-wait out-of-range batch leaves no GETZCNT waiter");
 
   Op overflow[1] = {{0, 32767, 0}};
   check(sv::operate(id, reinterpret_cast<uint64_t>(overflow), 1).err == d::ERANGE_,

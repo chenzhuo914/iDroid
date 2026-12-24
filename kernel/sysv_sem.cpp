@@ -248,12 +248,14 @@ Sys operate(int id, uint64_t addr, int count) {
       if (!permitted(s->info, cred, 2)) return Sys::fail(d::EACCES_);
       if (interrupted || thread_ending()) return Sys::fail(d::EINTR_);
       waiter = nullptr;
+      for (int n = 0; n < count; ++n) {
+        if (ops[n].index >= s->info.count) return Sys::fail(kBadIndex);
+      }
       auto values = s->values;
       std::array<int, kSems> undo{};
       bool has_undo = false;
       for (int n = 0; n < count; ++n) {
         const auto [index, delta, flags] = ops[n];
-        if (index >= s->info.count) return Sys::fail(kBadIndex);
         int next = values[index] + delta;
         if (next > kMax) return Sys::fail(d::ERANGE_);
         if (next < 0 || (!delta && next)) {
