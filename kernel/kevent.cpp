@@ -25,6 +25,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <vector>
 
 #include "commpage.h"
@@ -1584,11 +1585,13 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // the knote stays active unless nothing arrived since.
       uint32_t seen = k.activations;
       if (k.kev.fflags & MACH_RCV_MSG) {
+        const bool use_data_out = !k.kev.ext[1] && data_top;
         uint64_t buf = k.kev.ext[0];
-        uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
+        uint32_t cap = k.kev.ext[1] > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(k.kev.ext[1]);
         uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
-        if (!cap && data_top) {
-          cap = static_cast<uint32_t>(*data_top - data_bottom);
+        if (use_data_out) {
+          const uint64_t room = *data_top > data_bottom ? *data_top - data_bottom : 0;
+          cap = room > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(room);
           buf = data_bottom;  // filled from the bottom, then moved to the top
         }
         temp_unlock();
@@ -1601,15 +1604,26 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           sync_active(i);
           return false;
         }
-        if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
-          uint32_t full = got + 68;
-          uint64_t dst = (*data_top - full) & ~7ull;
-          std::vector<uint8_t> tmp(full);
-          if (trap::copy_in(tmp.data(), buf, full) && trap::copy_out(dst, tmp.data(), full)) {
-            buf = dst;
-            *data_top = dst;
-          } else {
+        if (r == 0 && stack_data && use_data_out) {
+          static constexpr uint32_t kTrailerSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+          const uint64_t room = *data_top > data_bottom ? *data_top - data_bottom : 0;
+          const uint64_t full = uint64_t{got} + kTrailerSizes[(opts >> 24) & 7];
+          if (full > room) {
             r = 0x10004008;  // MACH_RCV_INVALID_DATA
+          } else {
+            uint64_t dst = (*data_top - full) & ~7ull;
+            if (dst < data_bottom) dst = data_bottom;
+            if (dst == buf) {
+              *data_top = dst;
+            } else {
+              std::vector<uint8_t> tmp(full);
+              if (trap::copy_in(tmp.data(), buf, full) && trap::copy_out(dst, tmp.data(), full)) {
+                buf = dst;
+                *data_top = dst;
+              } else {
+                r = 0x10004008;  // MACH_RCV_INVALID_DATA
+              }
+            }
           }
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
@@ -2708,27 +2722,52 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   };
 
   // Wait for events.
+  constexpr int64_t kNsPerSec = 1000000000ll;
   int64_t timeout_ns = -1;
-  if (flags & KEVENT_FLAG_IMMEDIATE) timeout_ns = 0;
-  if (timeout_ptr) {
+  if (flags & KEVENT_FLAG_IMMEDIATE) {
+    timeout_ns = 0;
+  } else if (timeout_ptr) {
     int64_t ts[2];
     if (!trap::copy_in(ts, timeout_ptr, 16)) {
       release_active();
       return trap::Sys::fail(d::EFAULT_);
     }
-    timeout_ns = ts[0] * 1000000000 + ts[1];
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= kNsPerSec) {
+      release_active();
+      return trap::Sys::fail(d::EINVAL_);
+    }
+    if (ts[0] > (INT64_MAX - ts[1]) / kNsPerSec) {
+      timeout_ns = INT64_MAX;
+    } else {
+      timeout_ns = ts[0] * kNsPerSec + ts[1];
+    }
   }
-  struct timespec deadline;
+  struct timespec deadline{};
   if (timeout_ns > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ns / 1000000000;
-    deadline.tv_nsec += timeout_ns % 1000000000;
-    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+    int64_t add_sec = timeout_ns / kNsPerSec;
+    int64_t add_nsec = timeout_ns % kNsPerSec;
+    if (deadline.tv_nsec + add_nsec >= kNsPerSec) {
+      add_nsec -= kNsPerSec;
+      if (add_sec < INT64_MAX) ++add_sec;
+    }
+    const int64_t max_sec = std::numeric_limits<time_t>::max();
+    if (add_sec > max_sec - static_cast<int64_t>(deadline.tv_sec)) {
+      deadline.tv_sec = std::numeric_limits<time_t>::max();
+      deadline.tv_nsec = kNsPerSec - 1;
+    } else {
+      deadline.tv_sec += add_sec;
+      deadline.tv_nsec += add_nsec;
+    }
   }
   uint64_t data_top = 0, data_bottom = 0;
   if (which == 374 && a[5] && a[6]) {
     uint64_t avail = 0;
     if (!trap::copy_in(&avail, a[6], 8)) {
+      release_active();
+      return trap::Sys::fail(d::EFAULT_);
+    }
+    if (avail > UINT64_MAX - a[5]) {
       release_active();
       return trap::Sys::fail(d::EFAULT_);
     }
@@ -2784,15 +2823,20 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     if (timeout_ns > 0) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      int64_t left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
-      if (left <= 0) {
+      int64_t sec_diff = static_cast<int64_t>(deadline.tv_sec) - static_cast<int64_t>(now.tv_sec);
+      int64_t nsec_diff = static_cast<int64_t>(deadline.tv_nsec) - static_cast<int64_t>(now.tv_nsec);
+      if (nsec_diff < 0) {
+        --sec_diff;
+        nsec_diff += kNsPerSec;
+      }
+      if (sec_diff < 0 || (sec_diff == 0 && nsec_diff <= 0)) {
         g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
         KevHold h;
         --g_kqs[kq].active_refs;
         try_reclaim_closed_kq(kq);
         return trap::Sys::ok(0);
       }
-      rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
+      rel = {static_cast<time_t>(sec_diff), static_cast<long>(nsec_diff)};
       tp = &rel;
     }
     {

@@ -7,9 +7,11 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 #include "../../kernel/ipc.h"
@@ -45,6 +47,8 @@ ipc::ReadyHook ready;
 uint64_t token;
 void (*on_peek)();
 bool message;
+uint32_t receive_msg_len;
+bool receive_oversize;
 uint64_t receiver_key = 1;
 bool lose_receive_on_install;
 
@@ -297,10 +301,144 @@ void rearmed() {
   check(!on_peek, "port looked up");
   check(n == 1 && out.id == static_cast<uint64_t>(g_sv[0]) && out.filter == -1 && end.tv_sec - start.tv_sec < 2,
         "rearmed descriptor delivered without waiting");
+  kevent::fd_closed(static_cast<int>(q.v0));
+  kevent::fd_closed(static_cast<int>(g_observer));
   close(static_cast<int>(q.v0));
   close(static_cast<int>(g_observer));
   close(g_sv[0]);
   close(g_sv[1]);
+}
+
+void stack_data_bounds() {
+  auto q = kevent::kqueue_create();
+  check(!q.err, "stack_data kq");
+  trap::Ctx ctx{};
+  Event add{750, -8, 1 /*EV_ADD*/, 0, 0, 2 /*MACH_RCV_MSG, 8-byte minimal trailer*/, 0, 0, {}};
+  uint64_t add_args[8] = {q.v0, reinterpret_cast<uint64_t>(&add), 1, 0, 0, 0, 0, 0x1 /*IMMEDIATE*/};
+  auto ra = kevent::kevent(ctx, 374, add_args);
+  check(!ra.err && ra.v0 == 0, "stack_data add machport");
+
+  alignas(8) uint8_t arena[192];
+  auto reset_arena = [&] { memset(arena, 0xA5, sizeof arena); };
+  auto guards_ok = [&](size_t off, size_t len) {
+    for (size_t i = 0; i < off; ++i)
+      if (arena[i] != 0xA5) return false;
+    for (size_t i = off + len; i < sizeof arena; ++i)
+      if (arena[i] != 0xA5) return false;
+    return true;
+  };
+
+  // Case 1: 64-byte data_out with 32-byte msg + 8-byte trailer = 40 bytes.
+  // Hardcoding got + 68 (100) previously underflowed below data_out and wrapped data_available.
+  reset_arena();
+  message = true;
+  receive_msg_len = 32;
+  receive_oversize = false;
+  ready(token);
+  Event out{};
+  uint64_t avail = 64;
+  uint64_t base = reinterpret_cast<uint64_t>(arena + 64);
+  uint64_t qos_args[8] = {q.v0, 0, 0, reinterpret_cast<uint64_t>(&out), 1, base,
+                          reinterpret_cast<uint64_t>(&avail), 0x9 /*IMMEDIATE | STACK_DATA*/};
+  auto r = kevent::kevent(ctx, 374, qos_args);
+  check(!r.err && r.v0 == 1 && out.fflags == 0, "stack_data minimal trailer succeeds");
+  check(out.ext[0] == base + 24 && out.ext[1] == 32 && avail == 24, "stack_data exact top and left");
+  bool payload_ok = true;
+  for (size_t i = 0; i < 40; ++i)
+    if (arena[64 + 24 + i] != static_cast<uint8_t>(0x30 + i)) payload_ok = false;
+  check(payload_ok, "stack_data moved message + trailer intact");
+  check(guards_ok(64, 64), "stack_data sentinels untouched");
+
+  // Case 2: Unaligned data_out where room == full (40 bytes at offset 68).
+  // Aligning down by 8 must clamp to data_bottom rather than stepping into the leading sentinel.
+  reset_arena();
+  message = true;
+  receive_msg_len = 32;
+  ready(token);
+  out = {};
+  avail = 40;
+  base = reinterpret_cast<uint64_t>(arena + 68);
+  qos_args[5] = base;
+  r = kevent::kevent(ctx, 374, qos_args);
+  check(!r.err && r.v0 == 1 && out.fflags == 0, "stack_data unaligned exact fit succeeds");
+  check(out.ext[0] == base && out.ext[1] == 32 && avail == 0, "stack_data clamps dst to data_bottom");
+  check(guards_ok(68, 40), "stack_data unaligned sentinels untouched");
+
+  // Case 3: Receiver reports got + trailer > room -> MACH_RCV_INVALID_DATA, no underflow.
+  reset_arena();
+  message = true;
+  receive_msg_len = 60;
+  receive_oversize = true;
+  ready(token);
+  out = {};
+  avail = 64;
+  base = reinterpret_cast<uint64_t>(arena + 64);
+  qos_args[5] = base;
+  r = kevent::kevent(ctx, 374, qos_args);
+  check(!r.err && r.v0 == 1 && out.fflags == 0x10004008u && avail == 64,
+        "stack_data rejects full > room without underflow");
+  check(guards_ok(64, 64), "stack_data oversize sentinels untouched");
+
+  message = false;
+  receive_msg_len = 0;
+  receive_oversize = false;
+  add.flags = 2 /*EV_DELETE*/;
+  kevent::kevent(ctx, 374, add_args);
+  kevent::fd_closed(static_cast<int>(q.v0));
+  close(static_cast<int>(q.v0));
+}
+
+void qos_data_wrap() {
+  auto q = kevent::kqueue_create();
+  check(!q.err, "qos_data_wrap kq");
+  trap::Ctx ctx{};
+  Event out{};
+  uint8_t buf[16]{};
+  uint64_t avail = UINT64_MAX;
+  uint64_t args[8] = {q.v0, 0, 0, reinterpret_cast<uint64_t>(&out), 1,
+                      reinterpret_cast<uint64_t>(buf), reinterpret_cast<uint64_t>(&avail),
+                      0x1 /*IMMEDIATE*/};
+  auto r = kevent::kevent(ctx, 374, args);
+  check(r.err == 14 /*EFAULT*/, "kevent_qos rejects wrapping data_out + avail");
+  avail = sizeof buf;
+  r = kevent::kevent(ctx, 374, args);
+  check(!r.err && r.v0 == 0, "kevent_qos kq usable after wrap error");
+  kevent::fd_closed(static_cast<int>(q.v0));
+  close(static_cast<int>(q.v0));
+}
+
+void timeout_validation() {
+  auto q = kevent::kqueue_create();
+  check(!q.err, "timeout_validation kq");
+  trap::Ctx ctx{};
+  Event64 out{};
+  auto call_ts = [&](int64_t sec, int64_t nsec) {
+    int64_t ts[2] = {sec, nsec};
+    uint64_t args[8] = {q.v0, 0, 0, reinterpret_cast<uint64_t>(&out), 1, 0,
+                        reinterpret_cast<uint64_t>(ts), 0};
+    return kevent::kevent(ctx, 369, args);
+  };
+  check(call_ts(-1, 0).err == 22 /*EINVAL*/, "negative tv_sec rejected");
+  check(call_ts(0, -1).err == 22 /*EINVAL*/, "negative tv_nsec rejected");
+  check(call_ts(0, 1000000000ll).err == 22 /*EINVAL*/, "tv_nsec >= 1e9 rejected");
+
+  // Huge valid tv_sec must not trigger signed overflow UB in timeout/deadline math.
+  Event64 reg{888, -10 /*EVFILT_USER*/, 1 /*EV_ADD*/, 0, 0, 0, {}};
+  check(kevent64(q.v0, &reg, nullptr, 0) == 0, "register user event for huge timeout");
+  struct WakeArg { uint64_t kq; };
+  WakeArg warg{q.v0};
+  pthread_t th{};
+  check(pthread_create(&th, nullptr, [](void* p) -> void* {
+          usleep(20000);
+          Event64 trig{888, -10, 0, 0x01000000 /*NOTE_TRIGGER*/, 0, 0, {}};
+          kevent64(static_cast<WakeArg*>(p)->kq, &trig, nullptr, 0);
+          return nullptr;
+        }, &warg) == 0, "spawn waker thread");
+  auto r = call_ts(INT64_MAX / 2, 0);
+  pthread_join(th, nullptr);
+  check(!r.err && r.v0 == 1 && out.id == 888, "huge valid timeout waits cleanly without overflow");
+  kevent::fd_closed(static_cast<int>(q.v0));
+  close(static_cast<int>(q.v0));
 }
 }  // namespace
 
@@ -387,11 +525,23 @@ bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t key) {
   }
   return message && (!key || key == receiver_key);
 }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool* more,
-                      uint64_t key) {
+uint64_t receive_into(uint32_t, uint64_t options, uint64_t buf, uint32_t cap, uint32_t* out_size,
+                      uint32_t*, bool* more, uint64_t key) {
   if (more) *more = false;
   if (key && key != receiver_key) return MACH_RCV_INVALID_NAME;
   if (!message) return MACH_RCV_TIMED_OUT;
+  if (receive_msg_len) {
+    static constexpr uint32_t kTrailerSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+    const uint32_t tsize = kTrailerSizes[(options >> 24) & 7];
+    const uint32_t total = receive_msg_len + tsize;
+    if (!receive_oversize && total > cap) return 0x10004004u;  // MACH_RCV_TOO_LARGE
+    const uint32_t nwrite = total < cap ? total : cap;
+    uint8_t* p = reinterpret_cast<uint8_t*>(buf);
+    for (uint32_t i = 0; i < nwrite; ++i) p[i] = static_cast<uint8_t>(0x30 + i);
+    if (out_size) *out_size = receive_msg_len;
+    message = false;
+    return 0;
+  }
   std::abort();
 }
 }  // namespace ipc
@@ -409,6 +559,9 @@ int main() {
   rejected_install();
   reused_receiver(false);
   reused_receiver(true);
+  stack_data_bounds();
+  qos_data_wrap();
+  timeout_validation();
   if (failures) return 1;
   puts("kevent: workloop ownership, workqueue rescan, batches and rearmed descriptors passed");
 }
