@@ -261,6 +261,11 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 // A nonzero key binds a knote to the original port generation, checked under the IPC lock.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr, uint64_t key = 0);
+// Byte size of the Mach message trailer selected by receive options.
+inline constexpr uint32_t trailer_size(uint64_t options) {
+  constexpr uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
+}
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,

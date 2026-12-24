@@ -1605,9 +1605,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           return false;
         }
         if (r == 0 && stack_data && use_data_out) {
-          static constexpr uint32_t kTrailerSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
           const uint64_t room = *data_top > data_bottom ? *data_top - data_bottom : 0;
-          const uint64_t full = uint64_t{got} + kTrailerSizes[(opts >> 24) & 7];
+          const uint64_t full = uint64_t{got} + ipc::trailer_size(opts);
           if (full > room) {
             r = 0x10004008;  // MACH_RCV_INVALID_DATA
           } else {

@@ -1497,11 +1497,6 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint32_t* gen
   return copyin_in(g_task, name, disposition, id_out, gen_out, right_out);
 }
 
-uint32_t trailer_size(uint64_t options) {
-  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
-  return kSizes[(options >> 24) & 7];
-}
-
 uint32_t desc_size(uint8_t type) { return type == 0 ? 12 : 16; }
 
 // The most ports one message may carry, in port, guarded-port and out-of-line port descriptors together.

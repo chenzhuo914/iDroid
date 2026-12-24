@@ -410,33 +410,44 @@ void qos_data_wrap() {
 void timeout_validation() {
   auto q = kevent::kqueue_create();
   check(!q.err, "timeout_validation kq");
+  if (q.err) return;
+  alarm(15);
   trap::Ctx ctx{};
   Event64 out{};
-  auto call_ts = [&](int64_t sec, int64_t nsec) {
+  auto call_ts = [&](int64_t sec, int64_t nsec, uint32_t flags = 0) {
     int64_t ts[2] = {sec, nsec};
-    uint64_t args[8] = {q.v0, 0, 0, reinterpret_cast<uint64_t>(&out), 1, 0,
+    uint64_t args[8] = {q.v0, 0, 0, reinterpret_cast<uint64_t>(&out), 1, flags,
                         reinterpret_cast<uint64_t>(ts), 0};
     return kevent::kevent(ctx, 369, args);
   };
   check(call_ts(-1, 0).err == 22 /*EINVAL*/, "negative tv_sec rejected");
   check(call_ts(0, -1).err == 22 /*EINVAL*/, "negative tv_nsec rejected");
   check(call_ts(0, 1000000000ll).err == 22 /*EINVAL*/, "tv_nsec >= 1e9 rejected");
+  auto imm = call_ts(60, 0, 0x1 /*KEVENT_FLAG_IMMEDIATE*/);
+  check(!imm.err && imm.v0 == 0, "KEVENT_FLAG_IMMEDIATE ignores supplied timeout");
 
   // Huge valid tv_sec must not trigger signed overflow UB in timeout/deadline math.
   Event64 reg{888, -10 /*EVFILT_USER*/, 1 /*EV_ADD*/, 0, 0, 0, {}};
-  check(kevent64(q.v0, &reg, nullptr, 0) == 0, "register user event for huge timeout");
-  struct WakeArg { uint64_t kq; };
-  WakeArg warg{q.v0};
-  pthread_t th{};
-  check(pthread_create(&th, nullptr, [](void* p) -> void* {
-          usleep(20000);
-          Event64 trig{888, -10, 0, 0x01000000 /*NOTE_TRIGGER*/, 0, 0, {}};
-          kevent64(static_cast<WakeArg*>(p)->kq, &trig, nullptr, 0);
-          return nullptr;
-        }, &warg) == 0, "spawn waker thread");
-  auto r = call_ts(INT64_MAX / 2, 0);
-  pthread_join(th, nullptr);
-  check(!r.err && r.v0 == 1 && out.id == 888, "huge valid timeout waits cleanly without overflow");
+  bool registered = kevent64(q.v0, &reg, nullptr, 0) == 0;
+  check(registered, "register user event for huge timeout");
+  if (registered) {
+    struct WakeArg { uint64_t kq; };
+    WakeArg warg{q.v0};
+    pthread_t th{};
+    bool spawned = pthread_create(&th, nullptr, [](void* p) -> void* {
+            usleep(20000);
+            Event64 trig{888, -10, 0, 0x01000000 /*NOTE_TRIGGER*/, 0, 0, {}};
+            kevent64(static_cast<WakeArg*>(p)->kq, &trig, nullptr, 0);
+            return nullptr;
+          }, &warg) == 0;
+    check(spawned, "spawn waker thread");
+    if (spawned) {
+      auto r = call_ts(INT64_MAX / 2, 0);
+      pthread_join(th, nullptr);
+      check(!r.err && r.v0 == 1 && out.id == 888, "huge valid timeout waits cleanly without overflow");
+    }
+  }
+  alarm(0);
   kevent::fd_closed(static_cast<int>(q.v0));
   close(static_cast<int>(q.v0));
 }
@@ -531,8 +542,7 @@ uint64_t receive_into(uint32_t, uint64_t options, uint64_t buf, uint32_t cap, ui
   if (key && key != receiver_key) return MACH_RCV_INVALID_NAME;
   if (!message) return MACH_RCV_TIMED_OUT;
   if (receive_msg_len) {
-    static constexpr uint32_t kTrailerSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
-    const uint32_t tsize = kTrailerSizes[(options >> 24) & 7];
+    const uint32_t tsize = ipc::trailer_size(options);
     const uint32_t total = receive_msg_len + tsize;
     if (!receive_oversize && total > cap) return 0x10004004u;  // MACH_RCV_TOO_LARGE
     const uint32_t nwrite = total < cap ? total : cap;
