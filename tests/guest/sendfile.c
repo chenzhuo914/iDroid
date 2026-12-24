@@ -190,10 +190,21 @@ static void check_full_headers(int file) {
   assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
   while (write(sv[0], data, 1024) > 0) {}
   while (write(sv[0], data, 1) == 1) {}
-  assert(errno == EAGAIN && fcntl(sv[0], F_SETFL, 0) == 0);
+  assert(errno == EAGAIN);
+
+  // Invalid header and trailer iovecs must fail with EFAULT before socket I/O,
+  // rather than returning EAGAIN because the nonblocking socket is full.
+  struct iovec bad_iov[2] = {{(void*)"x", 1}, {(void*)1, 1}};
+  struct sf_hdtr bad_hdr = {.headers = bad_iov, .hdr_cnt = 2};
+  off_t len = 0;
+  fails(file, sv[0], 0, &len, &bad_hdr, 0, EFAULT);
+  struct sf_hdtr bad_trl = {.trailers = bad_iov, .trl_cnt = 2};
+  fails(file, sv[0], kBig, &len, &bad_trl, 0, EFAULT);
+
+  assert(fcntl(sv[0], F_SETFL, 0) == 0);
   struct iovec iov = {(void*)"x", 1};
   struct sf_hdtr hdtr = {&iov, 1, NULL, 0};
-  off_t len = 0;
+  len = 0;
   interrupted(file, sv[0], &len, &hdtr);
   assert(len == 0);
   assert(close(sv[0]) == 0 && close(sv[1]) == 0);
