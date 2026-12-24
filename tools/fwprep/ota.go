@@ -95,6 +95,7 @@ func extractOTA(im *image, treeName, treePath, dest string, opts otaOptions, pro
 			progress(w.files.Load(), w.bytes.Load())
 		}
 	}()
+	defer w.wg.Wait()
 
 	inner := newAAReader(&otaSegments{outer: newAAReader(io.NewSectionReader(im.source, 0, im.size))})
 	var links []byte

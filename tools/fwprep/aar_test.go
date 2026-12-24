@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // aaHeader makes an entry's header of the fields given, in order.
@@ -297,5 +299,42 @@ func TestOTAPayloadRejectsSymlinkEscapes(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "link")); err == nil {
 		t.Error("created hard link escape/link outside destination")
+	}
+}
+
+func TestExtractOTAWaitsAfterWriteOnEarlyError(t *testing.T) {
+	// Payload writes one valid file (spawning afterWrite) and then fails on an unsafe path.
+	payload := aaHeader("YAA1", aaUint("TYP", 1, 'D'), aaString("PAT", "usr"), aaUint("MOD", 2, 0o755))
+	payload = append(payload, aaFile("YAA1", "usr/a", 0o644, []byte("hello"))...)
+	payload = append(payload, aaFile("YAA1", "../escape", 0o644, []byte("bad"))...)
+
+	var inner, outer []byte
+	inner = append(inner, aaFile("AA01", "AssetData/payloadv2/payload.000", 0o644, pbzStored('m', payload, 1024))...)
+	outer = append(outer, aaHeader("AA01", aaUint("YOP", 1, 'M'), aaString("LBL", "main"))...)
+	outer = append(outer, aaHeader("AA01", aaUint("YOP", 1, 'E'), aaBlobField("DAT", uint32(len(inner))))...)
+	outer = append(outer, inner...)
+
+	im := &image{path: "bad.aea", source: bytes.NewReader(outer), size: int64(len(outer))}
+	var started, finished atomic.Bool
+	opts := otaOptions{
+		afterWrite: func(p string) error {
+			started.Store(true)
+			time.Sleep(50 * time.Millisecond)
+			if _, err := os.ReadFile(p); err != nil {
+				return err
+			}
+			finished.Store(true)
+			return nil
+		},
+	}
+	err := extractOTA(im, "", "", filepath.Join(t.TempDir(), "root"), opts, nil)
+	if err == nil {
+		t.Fatal("expected error from unsafe path in payload")
+	}
+	if !started.Load() {
+		t.Fatal("afterWrite never started")
+	}
+	if !finished.Load() {
+		t.Fatal("extractOTA returned while afterWrite goroutine was still running")
 	}
 }

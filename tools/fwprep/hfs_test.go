@@ -434,6 +434,40 @@ func TestHFSWalkLeavesRejectsMalformedNodes(t *testing.T) {
 	if err := hfsWalkLeaves(fk, noop); err == nil {
 		t.Error("expected error for non-power-of-two node size")
 	}
+
+	// Self-looping leaf chain with untrusted totalNodes = 0xffffffff must fail immediately.
+	loopBuf := make([]byte, 2*512)
+	binary.BigEndian.PutUint32(loopBuf[24:], 1)          // firstLeafNode
+	binary.BigEndian.PutUint16(loopBuf[32:], 512)        // nodeSize
+	binary.BigEndian.PutUint32(loopBuf[36:], 0xffffffff) // forged totalNodes
+	binary.BigEndian.PutUint32(loopBuf[512:], 1)         // fLink -> self
+	loopBuf[512+8] = 0xff                                // leaf
+	loopFork := &hfsFork{
+		v:       &hfsVolume{disk: bytes.NewReader(loopBuf), size: int64(len(loopBuf)), blockSize: 512},
+		size:    int64(len(loopBuf)),
+		extents: []hfsExtent{{start: 0, count: 2}},
+	}
+	if err := hfsWalkLeaves(loopFork, noop); err == nil || !strings.Contains(err.Error(), "loops") {
+		t.Errorf("expected loop error for self-looping leaf with forged totalNodes, got %v", err)
+	}
+
+	// Two-node leaf cycle (1 -> 2 -> 1) with forged totalNodes = 0xffffffff must fail immediately.
+	cycleBuf := make([]byte, 3*512)
+	binary.BigEndian.PutUint32(cycleBuf[24:], 1)
+	binary.BigEndian.PutUint16(cycleBuf[32:], 512)
+	binary.BigEndian.PutUint32(cycleBuf[36:], 0xffffffff)
+	binary.BigEndian.PutUint32(cycleBuf[512:], 2)   // node 1 -> 2
+	cycleBuf[512+8] = 0xff                          // leaf
+	binary.BigEndian.PutUint32(cycleBuf[1024:], 1)  // node 2 -> 1
+	cycleBuf[1024+8] = 0xff                         // leaf
+	cycleFork := &hfsFork{
+		v:       &hfsVolume{disk: bytes.NewReader(cycleBuf), size: int64(len(cycleBuf)), blockSize: 512},
+		size:    int64(len(cycleBuf)),
+		extents: []hfsExtent{{start: 0, count: 3}},
+	}
+	if err := hfsWalkLeaves(cycleFork, noop); err == nil || !strings.Contains(err.Error(), "loops") {
+		t.Errorf("expected loop error for 2-node leaf cycle with forged totalNodes, got %v", err)
+	}
 }
 
 func TestHFSRejectsNegativeForkSizeAndBadBlockSize(t *testing.T) {

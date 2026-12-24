@@ -465,16 +465,17 @@ func hfsWalkLeaves(t *hfsFork, fn func(key, data []byte) error) error {
 	}
 	nodeSize := int64(be.Uint16(head[32:]))
 	first := be.Uint32(head[24:])
-	total := be.Uint32(head[36:])
 	if nodeSize < 512 || nodeSize > 65536 || nodeSize&(nodeSize-1) != 0 {
 		return errors.New("B-tree with a bad node size")
 	}
+	maxNodes := t.size / nodeSize
 	node := make([]byte, nodeSize)
-	seen := 0
+	visited := make(map[uint32]struct{})
 	for n := first; n != 0; n = be.Uint32(node[0:]) {
-		if seen++; seen > int(total)+1 {
+		if _, ok := visited[n]; ok || int64(len(visited)) >= maxNodes {
 			return errors.New("B-tree leaf chain loops")
 		}
+		visited[n] = struct{}{}
 		if _, err := t.ReadAt(node, int64(n)*nodeSize); err != nil {
 			return err
 		}
